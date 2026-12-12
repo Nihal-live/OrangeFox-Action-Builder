@@ -1,10 +1,15 @@
-name: OrangeFox - Build
+name: OrangeFox - Build (miatoll + keyboard fix)
 
 # Credits to:
 # https://github.com/TeamWin
 # https://gitlab.com/OrangeFox
 # https://github.com/azwhikaru for Recovery Builder Template
-# And all Contributors in every repositories I used
+#
+# Put this file at .github/workflows/OrangeFox-Compile.yml in your fork.
+# Extra over the stock template:
+#   - backports OrangeFox commit fd98f33a (keyboard + hardware control fix)
+#   - verbose diagnostics (branches, product names, kernel config, patch result)
+#   - uploads build.log + output images as workflow artifacts (even on failure)
 
 on:
   workflow_dispatch:
@@ -20,33 +25,53 @@ on:
       DEVICE_TREE:
         description: 'OrangeFox Device Tree'
         required: true
-        default: 'https://github.com/cd-Crypton/custom_recovery_tree_realme_nashc'
+        default: 'https://gitlab.com/OrangeFox/device/miatoll.git'
       DEVICE_TREE_BRANCH:
-        description: 'OrangeFox Device Tree Branch'
+        description: 'OrangeFox Device Tree Branch (verify in the "Check device tree branches" step log)'
         required: true
-        default: 'android-12.1'
+        default: 'fox_12.1'
       DEVICE_PATH:
         description: 'Specify your Device Path'
         required: true
-        default: 'device/realme/nashc'
+        default: 'device/xiaomi/miatoll'
       DEVICE_NAME:
         description: 'Specify your Device Codename'
         required: true
-        default: 'nashc'
+        default: 'miatoll'
       BUILD_TARGET:
-        description: 'Specify your Build Target'
+        description: 'Specify your Build Target (miatoll log shows ro.orangefox.boot=1, try boot if recovery gives no image)'
         required: true
         default: 'recovery'
         type: choice
         options:
-        - boot
         - recovery
+        - boot
         - vendorboot
+      APPLY_KEYBOARD_FIX:
+        description: 'Backport fd98f33a keyboard fix'
+        required: true
+        default: true
+        type: boolean
+      RELEASE:
+        description: 'Also publish a GitHub Release (artifacts are always uploaded)'
+        required: true
+        default: false
+        type: boolean
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FOX_DIR: ${{ github.workspace }}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+  FIX_SHA: fd98f33a722bd0bd52034f170bb91e2862654d6b
+  FIX_REMOTE: https://gitlab.com/OrangeFox/bootable/Recovery.git
 
 jobs:
   build:
     name: Build OFR by ${{ github.actor }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 350
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     permissions:
@@ -54,7 +79,7 @@ jobs:
     steps:
     - name: Checkout
       uses: actions/checkout@v4
-              
+
     - name: Clean-up
       uses: rokibhasansagar/slimhub_actions@main
 
@@ -62,53 +87,176 @@ jobs:
       uses: pierotofy/set-swap-space@master
       with:
         swap-size-gb: 24
-      
+
+    - name: Disk and memory
+      run: |
+        df -h
+        free -h
+        nproc
+
     - name: Build Environment
       run: |
         sudo apt install aria2 -y
         git clone https://gitlab.com/OrangeFox/misc/scripts.git -b master
         cd scripts
         sudo bash setup/android_build_env.sh
-      
+
+    - name: Check device tree branches
+      run: |
+        set -x
+        git ls-remote --heads "${{ inputs.DEVICE_TREE }}" || { echo "::error::cannot reach device tree URL"; exit 1; }
+        if ! git ls-remote --exit-code --heads "${{ inputs.DEVICE_TREE }}" "${{ inputs.DEVICE_TREE_BRANCH }}"; then
+          echo "::error::Branch '${{ inputs.DEVICE_TREE_BRANCH }}' not found. Pick one from the list above."
+          exit 1
+        fi
+
     - name: Set-up Manifest
       if: inputs.MANIFEST_BRANCH == '11.0' || inputs.MANIFEST_BRANCH == '12.1'
       run: |
-        mkdir -p ${GITHUB_WORKSPACE}/OrangeFox
-        cd ${GITHUB_WORKSPACE}/OrangeFox
+        mkdir -p "${GITHUB_WORKSPACE}/OrangeFox"
+        cd "${GITHUB_WORKSPACE}/OrangeFox"
         git config --global user.name "${{ github.actor }}"
         git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
         git clone https://gitlab.com/OrangeFox/sync.git -b master
         cd sync
-        ./orangefox_sync.sh --branch ${{ inputs.MANIFEST_BRANCH }} --path ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+        ./orangefox_sync.sh --branch ${{ inputs.MANIFEST_BRANCH }} --path "${FOX_DIR}"
 
     - name: Clone Device Tree
       run: |
-        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+        cd "${FOX_DIR}"
         git clone ${{ inputs.DEVICE_TREE }} -b ${{ inputs.DEVICE_TREE_BRANCH }} ./${{ inputs.DEVICE_PATH }}
         cd ${{ inputs.DEVICE_PATH }}
         echo "COMMIT_ID=$(git rev-parse HEAD)" >> $GITHUB_ENV
+        git log -1 --oneline
+
+    - name: Backport keyboard hardware-control fix (fd98f33a)
+      if: inputs.APPLY_KEYBOARD_FIX
+      run: |
+        set -x
+        cd "${FOX_DIR}/bootable/recovery"
+        F=gui/pages.cpp
+        git log -1 --oneline
+        git status --short | head
+
+        if grep -q "NotifyTouch(TOUCH_START, centerX, centerY)" "$F"; then
+          echo "Fix already present in this tree, nothing to do."
+        else
+          git remote add fix "${FIX_REMOTE}" 2>/dev/null || true
+          set +e
+          git fetch --no-tags fix "${FIX_SHA}" && git cherry-pick -x "${FIX_SHA}"
+          RC=$?
+          set -e
+          if [ $RC -eq 0 ]; then
+            echo "cherry-pick OK"
+          else
+            echo "cherry-pick failed (rc=$RC), applying manual text patch"
+            git cherry-pick --abort 2>/dev/null || true
+            git checkout -- . 2>/dev/null || true
+            python3 - <<'PY_EOF'
+        import re, sys
+        p = 'gui/pages.cpp'
+        s = open(p).read()
+        fn = re.search(r'void\s+Page::SelectFocusedElement\s*\(\s*bool\s+longPressed\s*\)\s*\{', s)
+        if not fn:
+            sys.exit("SelectFocusedElement not found in gui/pages.cpp")
+        tail = s[fn.end():]
+        m = re.search(r'\n([ \t]*)if\s*\(\s*longPressed\s*\)', tail)
+        if not m:
+            sys.exit("anchor 'if (longPressed)' not found in SelectFocusedElement")
+        ind = m.group(1)
+        block = (
+            "\n" + ind + "GUIKeyboard* keyboard = dynamic_cast<GUIKeyboard*>(focusedElement);\n"
+            + ind + "if (keyboard) {\n"
+            + ind + "\tfocusedElement->NotifyTouch(TOUCH_START, centerX, centerY);\n"
+            + ind + "\tif (longPressed)\n"
+            + ind + "\t\tfocusedElement->NotifyTouch(TOUCH_HOLD, centerX, centerY);\n"
+            + ind + "\telse\n"
+            + ind + "\t\tfocusedElement->NotifyTouch(TOUCH_RELEASE, centerX, centerY);\n"
+            + ind + "\treturn;\n"
+            + ind + "}\n"
+        )
+        pos = fn.end() + m.start()
+        s = s[:pos] + block + s[pos:]
+        open(p, 'w').write(s)
+        print("manual patch applied")
+        PY_EOF
+          fi
+        fi
+
+        echo "===== verification ====="
+        if ! grep -q "NotifyTouch(TOUCH_START, centerX, centerY)" "$F"; then
+          echo "::error::Keyboard fix NOT present after patch step, aborting before the long build"
+          exit 1
+        fi
+        grep -n "NotifyTouch(TOUCH_START" "$F"
+        sed -n '/Page::SelectFocusedElement/,/^}/p' "$F" | head -80
+        git --no-pager diff --stat || true
+
+    - name: Diagnostics (product names, kernel, hardware-control flag)
+      continue-on-error: true
+      run: |
+        cd "${FOX_DIR}"
+        echo "===== product makefiles ====="
+        ls -la ${{ inputs.DEVICE_PATH }}
+        grep -rn -E "PRODUCT_NAME|PRODUCT_DEVICE" ${{ inputs.DEVICE_PATH }}/*.mk | head -20
+        cat ${{ inputs.DEVICE_PATH }}/AndroidProducts.mk 2>/dev/null
+        echo "===== kernel config ====="
+        grep -rn -E "PREBUILT_KERNEL|KERNEL_SOURCE|TARGET_KERNEL_CONFIG|BOARD_KERNEL_IMAGE_NAME|BOARD_INCLUDE_DTB|BOARD_PREBUILT_DTB" ${{ inputs.DEVICE_PATH }} | head -20
+        ls -la ${{ inputs.DEVICE_PATH }}/prebuilt 2>/dev/null
+        echo "===== hardware control flags in tree ====="
+        grep -rIn -i "HARDWARE_CONTROL" vendor/recovery bootable/recovery ${{ inputs.DEVICE_PATH }} 2>/dev/null | head -20
 
     - name: Building OrangeFox
       run: |
-        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+        cd "${FOX_DIR}"
         set +e
         source build/envsetup.sh
         export ALLOW_MISSING_DEPENDENCIES=true
         set -e
-        lunch twrp_${{ inputs.DEVICE_NAME }}-eng && make clean && mka adbd ${{ inputs.BUILD_TARGET }}image
+        set -o pipefail
+        N="${{ inputs.DEVICE_NAME }}"
+        {
+          lunch twrp_${N}-eng || lunch fox_${N}-eng
+          make clean
+          mka adbd ${{ inputs.BUILD_TARGET }}image
+        } 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+
+    - name: List outputs
+      if: always()
+      run: |
+        OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
+        ls -la "$OUT" 2>/dev/null | head -80
+        find "$OUT" -maxdepth 1 \( -name '*.img' -o -name '*.zip' \) -exec ls -la {} \; 2>/dev/null
+
+    - name: Collect artifacts
+      if: always()
+      run: |
+        OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
+        mkdir -p "${GITHUB_WORKSPACE}/artifacts"
+        cp -v "$OUT"/OrangeFox*.img "$OUT"/OrangeFox*.zip "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "$OUT"/recovery.img "$OUT"/boot.img "$OUT"/vendor_boot.img "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/build.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        (cd "${FOX_DIR}/bootable/recovery" && git --no-pager diff HEAD~1 -- gui/pages.cpp > "${GITHUB_WORKSPACE}/artifacts/pages.cpp.patch" 2>/dev/null) || true
+        ls -la "${GITHUB_WORKSPACE}/artifacts"
+
+    - name: Upload artifacts
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: orangefox-${{ inputs.DEVICE_NAME }}-${{ github.run_id }}
+        path: artifacts/
+        if-no-files-found: warn
 
     - name: Set Release Properties
+      if: success() && inputs.RELEASE
       run: |
-        echo "BUILD_DATE=$(TZ=Asia/Manila date +%Y%m%d)" >> $GITHUB_ENV
-        cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
-
+        echo "BUILD_DATE=$(TZ=Asia/Dhaka date +%Y%m%d)" >> $GITHUB_ENV
         DEVICE_TREE_URL="${{ inputs.DEVICE_TREE }}"
-        if [[ "${DEVICE_TREE_URL}" == *.git ]]; then
-          DEVICE_TREE_URL="${DEVICE_TREE_URL%.git}"
-        fi
+        DEVICE_TREE_URL="${DEVICE_TREE_URL%.git}"
         echo "DEVICE_TREE_URL=${DEVICE_TREE_URL}" >> $GITHUB_ENV
 
     - name: Upload to Release
+      if: success() && inputs.RELEASE
       uses: softprops/action-gh-release@v2
       with:
         files: |
@@ -119,6 +267,6 @@ jobs:
         body: |
           ## OrangeFox Recovery Build - Unofficial
           Build: fox_${{ inputs.MANIFEST_BRANCH }}
+          Includes keyboard hardware-control backport: ${{ inputs.APPLY_KEYBOARD_FIX }}
           Device: [Device Tree/Branch](${{ env.DEVICE_TREE_URL }}/tree/${{ inputs.DEVICE_TREE_BRANCH }})
           Commit: Most recent [commit](${{ env.DEVICE_TREE_URL }}/commit/${{ env.COMMIT_ID }}) during building.
-          
