@@ -1,4 +1,4 @@
-name: OrangeFox - Build (miatoll + keyboard fix)
+name: OrangeFox - Build (miatoll + patched kernel)
 
 # Credits to:
 # https://github.com/TeamWin
@@ -7,13 +7,26 @@ name: OrangeFox - Build (miatoll + keyboard fix)
 #
 # Put this file at .github/workflows/OrangeFox-Compile.yml in your fork.
 # Extra over the stock template:
+#   - BUILD_MODE: full = patched kernel + recovery | kernel-only = just
+#     Image.gz-dtb (manual install) | recovery-only = old behaviour
+#   - builds the kernel from KERNEL_REPO/KERNEL_BRANCH, applies every
+#     *.patch found in PATCH_DIR (put your patches/ folder in repo root)
 #   - backports OrangeFox commit fd98f33a (keyboard + hardware control fix)
 #   - verbose diagnostics (branches, product names, kernel config, patch result)
-#   - uploads build.log + output images as workflow artifacts (even on failure)
+#   - uploads build.log + output images + kernel zip as artifacts (even on failure)
 
 on:
   workflow_dispatch:
     inputs:
+      BUILD_MODE:
+        description: 'full = kernel+recovery | kernel-only = only Image.gz-dtb | recovery-only = no kernel build'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+        - full
+        - kernel-only
+        - recovery-only
       MANIFEST_BRANCH:
         description: 'OrangeFox Manifest Branch'
         required: true
@@ -38,20 +51,23 @@ on:
         description: 'Specify your Device Codename'
         required: true
         default: 'miatoll'
-      BUILD_TARGET:
-        description: 'Specify your Build Target (miatoll log shows ro.orangefox.boot=1, try boot if recovery gives no image)'
-        required: true
-        default: 'recovery'
+      KERNEL_ZIP:
+        description: 'Kernel zip in THIS repo (path to .zip, or a folder: newest .zip is used). Ignored in "full" mode (fresh kernel wins). Empty = keep the tree kernel'
+        required: false
+        default: ''
+      KERNEL_VARIANT:
+        description: 'Which tree kernel folder to replace (fbev2 = prebuilt/fbev2, default = prebuilt)'
+        required: false
+        default: 'both'
         type: choice
         options:
-        - recovery
-        - boot
-        - vendorboot
-      APPLY_KEYBOARD_FIX:
-        description: 'Backport fd98f33a keyboard fix'
-        required: true
-        default: true
-        type: boolean
+        - both
+        - fbev2
+        - default
+      OVERRIDE_DIR:
+        description: 'Folder in THIS repo copied over the device tree (same relative paths). Empty = none'
+        required: false
+        default: ''
       RELEASE:
         description: 'Also publish a GitHub Release (artifacts are always uploaded)'
         required: true
@@ -66,6 +82,17 @@ env:
   FOX_DIR: ${{ github.workspace }}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
   FIX_SHA: fd98f33a722bd0bd52034f170bb91e2862654d6b
   FIX_REMOTE: https://gitlab.com/OrangeFox/bootable/Recovery.git
+  # ---------------- kernel build settings (edit here) ----------------
+  # Kernel source for BUILD_MODE=full / kernel-only
+  KERNEL_REPO: https://github.com/RiteshSahany/kernel_xiaomi_sm6250.git
+  KERNEL_BRANCH: 16-24012026
+  KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
+  # Folder in THIS repo with *.patch files (applied in sorted order).
+  # Empty string = build without patches.
+  PATCH_DIR: patches
+  # Was an input before; change to boot / vendorboot if needed
+  BUILD_TARGET: recovery
+  # ------------------------------------------------------------------
 
 jobs:
   build:
@@ -80,13 +107,18 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4
 
-    - name: Clean-up
-      uses: rokibhasansagar/slimhub_actions@main
+    - name: Fast clean-up (parallel)
+      run: |
+        for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/lib/node_modules; do
+          sudo rm -rf "$d" &
+        done
+        wait
+        df -h /
 
     - name: Swap Space
       uses: pierotofy/set-swap-space@master
       with:
-        swap-size-gb: 24
+        swap-size-gb: 12
 
     - name: Disk and memory
       run: |
@@ -94,7 +126,102 @@ jobs:
         free -h
         nproc
 
+    # ------------------------------------------------------------------
+    # Kernel: clone KERNEL_REPO @ KERNEL_BRANCH, apply PATCH_DIR/*.patch,
+    # build Image.gz-dtb.  Runs for BUILD_MODE = full | kernel-only.
+    # ------------------------------------------------------------------
+    - name: Build kernel (clone + patches + Image.gz-dtb)
+      if: inputs.BUILD_MODE != 'recovery-only'
+      run: |
+        set -e
+        exec > >(tee -a "${GITHUB_WORKSPACE}/kernel_build.log") 2>&1
+        echo "=== kernel build: mode=${{ inputs.BUILD_MODE }} repo=$KERNEL_REPO branch=$KERNEL_BRANCH ==="
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zip \
+          clang lld llvm gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+        git clone --depth 1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" "${GITHUB_WORKSPACE}/kernel_src"
+        cd "${GITHUB_WORKSPACE}/kernel_src"
+        git log -1 --oneline
+
+        # ---- apply patches ----
+        if [ -n "$PATCH_DIR" ]; then
+          PD="${GITHUB_WORKSPACE}/${PATCH_DIR}"
+          if [ ! -d "$PD" ]; then
+            echo "::error::PATCH_DIR '$PATCH_DIR' not found in this repo (add your patches folder)"
+            exit 1
+          fi
+          shopt -s nullglob
+          PLIST=("$PD"/*.patch)
+          shopt -u nullglob
+          if [ ${#PLIST[@]} -eq 0 ]; then
+            echo "::error::no *.patch files in '$PATCH_DIR' (set PATCH_DIR: '' in the yml to build unpatched)"
+            exit 1
+          fi
+          for p in "${PLIST[@]}"; do
+            echo "== applying $(basename "$p") =="
+            if patch -p1 -N --dry-run < "$p" >/dev/null 2>&1; then
+              patch -p1 -N < "$p"
+            elif patch -p1 -R --dry-run < "$p" >/dev/null 2>&1; then
+              echo "   (already applied, skipping)"
+            else
+              echo "::error::$(basename "$p") does not apply to $KERNEL_BRANCH"
+              exit 1
+            fi
+          done
+        else
+          echo "PATCH_DIR is empty -> building WITHOUT patches"
+        fi
+
+        # ---- configure + build (clang first, gcc fallback) ----
+        make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
+        if make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+             CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb; then
+          echo "toolchain: clang"
+        else
+          echo "::warning::clang build failed -> retrying with gcc (clean output dir)"
+          rm -rf out
+          make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
+          make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb
+          echo "toolchain: gcc"
+        fi
+
+        K="out/arch/arm64/boot/Image.gz-dtb"
+        [ -f "$K" ] || { echo "::error::Image.gz-dtb was not produced"; exit 1; }
+        mkdir -p "${GITHUB_WORKSPACE}/kernel_out/dtbs"
+        cp -v "$K" "${GITHUB_WORKSPACE}/kernel_out/"
+        find out/arch/arm64/boot/dts -name '*atoll*.dtb' -exec cp -v {} "${GITHUB_WORKSPACE}/kernel_out/dtbs/" \; 2>/dev/null || true
+
+        # kernel version string (read from the gz stream)
+        python3 - <<'PYEOF'
+        import zlib, re, os
+        p = os.path.join(os.environ['GITHUB_WORKSPACE'], 'kernel_out', 'Image.gz-dtb')
+        data = open(p, 'rb').read()
+        idx = data.find(b'\x1f\x8b\x08')
+        out = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data[idx:])
+        m = re.search(rb'Linux version [^\x00]{0,140}', out)
+        print('BUILT:', m.group(0).decode(errors='replace') if m else 'version not found')
+        PYEOF
+
+        cat > "${GITHUB_WORKSPACE}/kernel_out/WHERE-TO-PUT.txt" <<'WHEOF'
+        Built Image.gz-dtb for miatoll (Imperial-X base + patches).
+
+        MANUAL INSTALL (kernel-only mode):
+          1. Copy Image.gz-dtb into device/xiaomi/miatoll/prebuilt/fbev2/
+             (replace the file; keep that folder's dtbo.img and dtbs/ as they are)
+          2. Commit + push your device tree, then run this workflow with
+             BUILD_MODE = recovery-only.
+          Or: upload this zip to the workflow repo and run with
+             KERNEL_ZIP = <path to this zip>, KERNEL_VARIANT = fbev2,
+             BUILD_MODE = recovery-only.
+        WHEOF
+        cd "${GITHUB_WORKSPACE}"
+        zip -qry "kernel-Image.gz-dtb-${{ github.run_id }}.zip" kernel_out
+        echo "=== kernel artifact ready ==="
+        ls -la "${GITHUB_WORKSPACE}/kernel_out"
+
     - name: Build Environment
+      if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         sudo apt install aria2 -y
         git clone https://gitlab.com/OrangeFox/misc/scripts.git -b master
@@ -102,6 +229,7 @@ jobs:
         sudo bash setup/android_build_env.sh
 
     - name: Check device tree branches
+      if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -x
         git ls-remote --heads "${{ inputs.DEVICE_TREE }}" || { echo "::error::cannot reach device tree URL"; exit 1; }
@@ -111,7 +239,7 @@ jobs:
         fi
 
     - name: Set-up Manifest
-      if: inputs.MANIFEST_BRANCH == '11.0' || inputs.MANIFEST_BRANCH == '12.1'
+      if: (inputs.MANIFEST_BRANCH == '11.0' || inputs.MANIFEST_BRANCH == '12.1') && inputs.BUILD_MODE != 'kernel-only'
       run: |
         mkdir -p "${GITHUB_WORKSPACE}/OrangeFox"
         cd "${GITHUB_WORKSPACE}/OrangeFox"
@@ -122,6 +250,7 @@ jobs:
         ./orangefox_sync.sh --branch ${{ inputs.MANIFEST_BRANCH }} --path "${FOX_DIR}"
 
     - name: Clone Device Tree
+      if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         cd "${FOX_DIR}"
         git clone ${{ inputs.DEVICE_TREE }} -b ${{ inputs.DEVICE_TREE_BRANCH }} ./${{ inputs.DEVICE_PATH }}
@@ -129,8 +258,91 @@ jobs:
         echo "COMMIT_ID=$(git rev-parse HEAD)" >> $GITHUB_ENV
         git log -1 --oneline
 
+    # ------------------------------------------------------------------
+    # full mode        -> freshly built kernel wins (KERNEL_ZIP ignored)
+    # recovery-only    -> old behaviour: KERNEL_ZIP / OVERRIDE_DIR
+    # ------------------------------------------------------------------
+    - name: Inject kernel (fresh or KERNEL_ZIP) / override files
+      if: inputs.BUILD_MODE == 'full' || (inputs.BUILD_MODE == 'recovery-only' && (inputs.KERNEL_ZIP != '' || inputs.OVERRIDE_DIR != ''))
+      env:
+        KZIP: ${{ inputs.KERNEL_ZIP }}
+        KVAR: ${{ inputs.KERNEL_VARIANT }}
+        ODIR: ${{ inputs.OVERRIDE_DIR }}
+      run: |
+        set -e
+        TREE="${FOX_DIR}/${{ inputs.DEVICE_PATH }}"
+        PRE="$TREE/prebuilt"
+        echo "== tree prebuilt before =="; find "$PRE" -maxdepth 2 -type f -exec sha256sum {} \; | cut -c1-16,65- || true
+
+        case "$KVAR" in
+          default) TARGETS="$PRE" ;;
+          fbev2)   TARGETS="$PRE/fbev2" ;;
+          *)       TARGETS="$PRE $PRE/fbev2" ;;
+        esac
+
+        FRESH="${GITHUB_WORKSPACE}/kernel_out/Image.gz-dtb"
+        if [ -f "$FRESH" ]; then
+          echo "== fresh kernel built this run =="
+          if [ -n "$KZIP" ]; then
+            echo "::warning::KERNEL_ZIP is set but a fresh kernel exists -> KERNEL_ZIP IGNORED"
+          fi
+          if [ "$KVAR" = "both" ]; then
+            echo "::warning::KERNEL_VARIANT=both: default and fbev2 will both get the SAME fresh kernel (Yuki copy is overwritten)"
+          fi
+          # fresh kernel is Imperial-X based -> pair it with the matching dtbo/dtbs
+          SRC_DTBO="$PRE/fbev2/dtbo.img"
+          SRC_DTBS="$PRE/fbev2/dtbs"
+          for D in $TARGETS; do
+            if [ ! -d "$D" ]; then echo "::warning::$D not found, skipping"; continue; fi
+            cp -fv "$FRESH" "$D/Image.gz-dtb"
+            if [ -f "$SRC_DTBO" ] && ! cmp -s "$SRC_DTBO" "$D/dtbo.img"; then
+              cp -fv "$SRC_DTBO" "$D/dtbo.img"
+            fi
+            if [ -d "$SRC_DTBS" ] && [ "$D/dtbs" -ef "$SRC_DTBS" ] 2>/dev/null; then
+              :
+            elif [ -d "$SRC_DTBS" ]; then
+              rm -rf "$D/dtbs" && cp -r "$SRC_DTBS" "$D/dtbs"
+              echo "dtbs synced from fbev2 into $D"
+            fi
+          done
+        elif [ -n "$KZIP" ]; then
+          SRC="${GITHUB_WORKSPACE}/$KZIP"
+          [ -d "$SRC" ] && SRC=$(ls -t "$SRC"/*.zip | head -1)
+          [ -f "$SRC" ] || { echo "::error::kernel zip not found: $KZIP"; exit 1; }
+          echo "Using kernel zip: $SRC"
+          rm -rf /tmp/kz && mkdir /tmp/kz && unzip -q "$SRC" -d /tmp/kz
+          echo "== zip contents =="; find /tmp/kz -maxdepth 3 | head -60
+
+          K=$(find /tmp/kz -name Image.gz-dtb | head -1)
+          if [ -z "$K" ]; then
+            DTB=$(find /tmp/kz -maxdepth 3 -type f -name dtb | head -1)
+            GZ=$(find /tmp/kz -maxdepth 3 -type f -name Image.gz | head -1)
+            RAW=$(find /tmp/kz -maxdepth 3 -type f -name Image | head -1)
+            if [ -n "$DTB" ] && [ -n "$GZ" ]; then cat "$GZ" "$DTB" > /tmp/Image.gz-dtb
+            elif [ -n "$DTB" ] && [ -n "$RAW" ]; then gzip -9 -c "$RAW" > /tmp/Image.gz && cat /tmp/Image.gz "$DTB" > /tmp/Image.gz-dtb
+            else echo "::error::No Image.gz-dtb (or Image/Image.gz + dtb) found in zip"; exit 1; fi
+            K=/tmp/Image.gz-dtb
+          fi
+          O=$(find /tmp/kz -name dtbo.img | head -1)
+          DD=$(find /tmp/kz -type d -name dtbs | head -1)
+
+          for D in $TARGETS; do
+            if [ ! -d "$D" ]; then echo "::warning::$D not found, skipping"; continue; fi
+            cp -fv "$K" "$D/Image.gz-dtb"
+            [ -n "$O" ]  && cp -fv "$O" "$D/dtbo.img"
+            [ -n "$DD" ] && { rm -rf "$D/dtbs"; cp -r "$DD" "$D/dtbs"; echo "dtbs replaced in $D"; }
+            [ -z "$DD" ] && echo "::warning::zip has no dtbs folder, keeping old dtbs in $D (may not match new kernel)"
+          done
+        fi
+
+        if [ -n "$ODIR" ]; then
+          [ -d "${GITHUB_WORKSPACE}/$ODIR" ] || { echo "::error::override dir not found: $ODIR"; exit 1; }
+          cp -av "${GITHUB_WORKSPACE}/$ODIR"/. "$TREE"/
+        fi
+        echo "== tree prebuilt after =="; find "$PRE" -maxdepth 2 -type f -exec sha256sum {} \; | cut -c1-16,65-
+
     - name: Backport keyboard hardware-control fix (fd98f33a)
-      if: inputs.APPLY_KEYBOARD_FIX
+      if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -x
         cd "${FOX_DIR}/bootable/recovery"
@@ -192,7 +404,34 @@ jobs:
         sed -n '/Page::SelectFocusedElement/,/^}/p' "$F" | head -80
         git --no-pager diff --stat || true
 
+    - name: Show kernel variant logic
+      if: inputs.BUILD_MODE != 'kernel-only'
+      continue-on-error: true
+      run: |
+        cd "${FOX_DIR}/${{ inputs.DEVICE_PATH }}"
+        sed -n '55,125p' BoardConfig.mk
+        grep -rIn -i "fbev2" --include=*.mk --include=*.sh --include=*.md . | head
+
+    - name: Restore ccache
+      if: inputs.BUILD_MODE != 'kernel-only'
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.ccache
+        key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+        restore-keys: |
+          ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-
+
+    - name: Setup ccache
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        sudo apt-get install -y ccache
+        ccache --set-config=max_size=5G
+        ccache --set-config=compression=true
+        ccache --set-config=sloppiness=include_file_mtime,time_macros
+        ccache -z
+
     - name: Diagnostics (product names, kernel, hardware-control flag)
+      if: inputs.BUILD_MODE != 'kernel-only'
       continue-on-error: true
       run: |
         cd "${FOX_DIR}"
@@ -207,22 +446,36 @@ jobs:
         grep -rIn -i "HARDWARE_CONTROL" vendor/recovery bootable/recovery ${{ inputs.DEVICE_PATH }} 2>/dev/null | head -20
 
     - name: Building OrangeFox
+      if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         cd "${FOX_DIR}"
         set +e
         source build/envsetup.sh
         export ALLOW_MISSING_DEPENDENCIES=true
+        export USE_CCACHE=1
+        export CCACHE_EXEC=$(which ccache)
+        export CCACHE_DIR=$HOME/.ccache
         set -e
         set -o pipefail
         N="${{ inputs.DEVICE_NAME }}"
         {
           lunch twrp_${N}-eng || lunch fox_${N}-eng
-          make clean
-          mka adbd ${{ inputs.BUILD_TARGET }}image
+          mka adbd ${BUILD_TARGET}image
         } 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
 
+    - name: Save ccache
+      if: always() && inputs.BUILD_MODE != 'kernel-only'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.ccache
+        key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+
+    - name: ccache stats
+      if: always() && inputs.BUILD_MODE != 'kernel-only'
+      run: ccache -s
+
     - name: List outputs
-      if: always()
+      if: always() && inputs.BUILD_MODE != 'kernel-only'
       run: |
         OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
         ls -la "$OUT" 2>/dev/null | head -80
@@ -233,6 +486,11 @@ jobs:
       run: |
         OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
         mkdir -p "${GITHUB_WORKSPACE}/artifacts"
+        # kernel (any mode that built one)
+        cp -v "${GITHUB_WORKSPACE}"/kernel-Image.gz-dtb-*.zip "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/kernel_out/Image.gz-dtb" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/kernel_build.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        # recovery
         cp -v "$OUT"/OrangeFox*.img "$OUT"/OrangeFox*.zip "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         cp -v "$OUT"/recovery.img "$OUT"/boot.img "$OUT"/vendor_boot.img "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         cp -v "${GITHUB_WORKSPACE}/build.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
@@ -248,7 +506,7 @@ jobs:
         if-no-files-found: warn
 
     - name: Set Release Properties
-      if: success() && inputs.RELEASE
+      if: success() && inputs.RELEASE && inputs.BUILD_MODE != 'kernel-only'
       run: |
         echo "BUILD_DATE=$(TZ=Asia/Dhaka date +%Y%m%d)" >> $GITHUB_ENV
         DEVICE_TREE_URL="${{ inputs.DEVICE_TREE }}"
@@ -256,7 +514,7 @@ jobs:
         echo "DEVICE_TREE_URL=${DEVICE_TREE_URL}" >> $GITHUB_ENV
 
     - name: Upload to Release
-      if: success() && inputs.RELEASE
+      if: success() && inputs.RELEASE && inputs.BUILD_MODE != 'kernel-only'
       uses: softprops/action-gh-release@v2
       with:
         files: |
@@ -267,6 +525,5 @@ jobs:
         body: |
           ## OrangeFox Recovery Build - Unofficial
           Build: fox_${{ inputs.MANIFEST_BRANCH }}
-          Includes keyboard hardware-control backport: ${{ inputs.APPLY_KEYBOARD_FIX }}
           Device: [Device Tree/Branch](${{ env.DEVICE_TREE_URL }}/tree/${{ inputs.DEVICE_TREE_BRANCH }})
           Commit: Most recent [commit](${{ env.DEVICE_TREE_URL }}/commit/${{ env.COMMIT_ID }}) during building.
