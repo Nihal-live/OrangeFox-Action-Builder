@@ -1,0 +1,11 @@
+--- a/drivers/input/touchscreen/ft8756_spi/focaltech_config.h
++++ b/drivers/input/touchscreen/ft8756_spi/focaltech_config.h
+@@ -160,7 +160,7 @@
+  * ESD check & protection
+  * default: disable
+  */
+-#define FTS_ESDCHECK_EN                         0
++#define FTS_ESDCHECK_EN                         1
+ 
+ /*
+  * Production test enable
