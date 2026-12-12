@@ -74,6 +74,10 @@ on:
         default: false
         type: boolean
 
+concurrency:
+  group: orangefox-build-${{ github.ref }}
+  cancel-in-progress: true
+
 defaults:
   run:
     shell: bash
@@ -175,6 +179,15 @@ jobs:
 
         # ---- configure + build (clang first, gcc fallback) ----
         make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
+
+        # cross-binutils on ubuntu-22.04 predates DWARF5: clang's default
+        # debug-info format trips "Unrecognized form: 0x22/0x23" warnings
+        # from objdump on every object file (via recordmcount), which can
+        # flood the step log past GitHub's limit. Force DWARF4 instead.
+        ./scripts/config --file out/.config \
+          --enable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 2>/dev/null || true
+        make O=out ARCH=arm64 olddefconfig
+
         if make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
              CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb; then
           echo "toolchain: clang"
@@ -182,6 +195,9 @@ jobs:
           echo "::warning::clang build failed -> retrying with gcc (clean output dir)"
           rm -rf out
           make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
+          ./scripts/config --file out/.config \
+            --enable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 2>/dev/null || true
+          make O=out ARCH=arm64 olddefconfig
           make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb
           echo "toolchain: gcc"
         fi
@@ -200,7 +216,12 @@ jobs:
         idx = data.find(b'\x1f\x8b\x08')
         out = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data[idx:])
         m = re.search(rb'Linux version [^\x00]{0,140}', out)
-        print('BUILT:', m.group(0).decode(errors='replace') if m else 'version not found')
+        line = m.group(0).decode(errors='replace') if m else 'version not found'
+        print('BUILT:', line)
+        summary = os.environ.get('GITHUB_STEP_SUMMARY')
+        if summary:
+            with open(summary, 'a') as f:
+                f.write(f"### Kernel build\n- **Repo/branch:** {os.environ['KERNEL_REPO']} @ {os.environ['KERNEL_BRANCH']}\n- **Version:** `{line}`\n")
         PYEOF
 
         cat > "${GITHUB_WORKSPACE}/kernel_out/WHERE-TO-PUT.txt" <<'WHEOF'
@@ -253,8 +274,8 @@ jobs:
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         cd "${FOX_DIR}"
-        git clone ${{ inputs.DEVICE_TREE }} -b ${{ inputs.DEVICE_TREE_BRANCH }} ./${{ inputs.DEVICE_PATH }}
-        cd ${{ inputs.DEVICE_PATH }}
+        git clone "${{ inputs.DEVICE_TREE }}" -b "${{ inputs.DEVICE_TREE_BRANCH }}" "./${{ inputs.DEVICE_PATH }}"
+        cd "${{ inputs.DEVICE_PATH }}"
         echo "COMMIT_ID=$(git rev-parse HEAD)" >> $GITHUB_ENV
         git log -1 --oneline
 
@@ -484,6 +505,15 @@ jobs:
     - name: Collect artifacts
       if: always()
       run: |
+        {
+          echo "## OrangeFox build summary"
+          echo "- **Mode:** ${{ inputs.BUILD_MODE }}"
+          echo "- **Device:** ${{ inputs.DEVICE_NAME }} (${{ inputs.DEVICE_PATH }})"
+          echo "- **Manifest branch:** ${{ inputs.MANIFEST_BRANCH }}"
+          echo "- **Kernel variant target:** ${{ inputs.KERNEL_VARIANT }}"
+          echo "- **Result:** ${{ job.status }}"
+        } >> "$GITHUB_STEP_SUMMARY"
+
         OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
         mkdir -p "${GITHUB_WORKSPACE}/artifacts"
         # kernel (any mode that built one)
