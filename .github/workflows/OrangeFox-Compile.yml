@@ -269,6 +269,16 @@ jobs:
           echo "PATCH_DIR is empty -> building WITHOUT patches"
         fi
 
+        # Erabous stores KernelSU outside the shallow source checkout and
+        # links drivers/kernelsu to ../KernelSU/kernel. Its own pinned setup
+        # script fetches that source and applies the required 4.14 ports;
+        # without this, Kconfig fails immediately because drivers/kernelsu is
+        # a dangling symlink.
+        if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
+          bash scripts/ksu-nova-erabous-setup.sh
+          test -f drivers/kernelsu/Kconfig || { echo "::error::Erabous KernelSU setup did not populate drivers/kernelsu"; exit 1; }
+        fi
+
         # ---- configure + build (clang first, gcc fallback) ----
         make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
 
