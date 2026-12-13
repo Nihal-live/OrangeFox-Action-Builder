@@ -332,10 +332,30 @@ jobs:
     - name: Build Environment
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
-        sudo apt install aria2 -y
-        git clone https://gitlab.com/OrangeFox/misc/scripts.git -b master
+        set -Eeuo pipefail
+        LOG="${GITHUB_WORKSPACE}/build_environment.log"
+        exec > >(tee -a "$LOG") 2>&1
+        trap 'rc=$?; trap - ERR; echo "::error::Build Environment failed at line ${LINENO} (exit $rc)"; if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then { echo "### Build Environment failure"; echo "```text"; tail -n 100 "$LOG"; echo "```"; } >> "$GITHUB_STEP_SUMMARY"; fi; exit "$rc"' ERR
+        echo "Preparing OrangeFox build dependencies"
+        sudo apt-get update
+        sudo apt-get install -y aria2
+        attempt=1
+        while [ "$attempt" -le 3 ]; do
+          echo "Cloning OrangeFox build scripts (attempt $attempt/3)"
+          if git clone --depth 1 --branch master https://gitlab.com/OrangeFox/misc/scripts.git scripts; then
+            break
+          fi
+          rm -rf scripts
+          if [ "$attempt" -eq 3 ]; then
+            echo "::error::Unable to clone OrangeFox build scripts from GitLab after 3 attempts"
+            exit 1
+          fi
+          sleep $((attempt * 10))
+          attempt=$((attempt + 1))
+        done
+        test -f scripts/setup/android_build_env.sh
         cd scripts
-        sudo bash setup/android_build_env.sh
+        sudo bash -x setup/android_build_env.sh
 
     - name: Check device tree branches
       if: inputs.BUILD_MODE != 'kernel-only'
@@ -635,8 +655,12 @@ jobs:
       if: always() && inputs.BUILD_MODE != 'kernel-only'
       run: |
         OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
-        ls -la "$OUT" 2>/dev/null | head -80
-        find "$OUT" -maxdepth 1 \( -name '*.img' -o -name '*.zip' \) -exec ls -la {} \; 2>/dev/null
+        if [ -d "$OUT" ]; then
+          ls -la "$OUT" 2>/dev/null | head -80 || true
+          find "$OUT" -maxdepth 1 \( -name '*.img' -o -name '*.zip' \) -exec ls -la {} \; 2>/dev/null || true
+        else
+          echo "No product output directory was created ($OUT)"
+        fi
 
     - name: Collect artifacts
       if: always()
@@ -660,6 +684,7 @@ jobs:
         cp -v "$OUT"/OrangeFox*.img "$OUT"/OrangeFox*.zip "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         cp -v "$OUT"/recovery.img "$OUT"/boot.img "$OUT"/vendor_boot.img "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         cp -v "${GITHUB_WORKSPACE}/build.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/build_environment.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         (cd "${FOX_DIR}/bootable/recovery" && git --no-pager diff HEAD~1 -- gui/pages.cpp > "${GITHUB_WORKSPACE}/artifacts/pages.cpp.patch" 2>/dev/null) || true
         ls -la "${GITHUB_WORKSPACE}/artifacts"
 
