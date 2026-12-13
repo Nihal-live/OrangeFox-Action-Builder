@@ -220,18 +220,27 @@ jobs:
         make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
 
         # Keep the proven Imperial-X recovery defconfig intact except for the
-        # minimum FT8756 stack: Yuki driver, its helper services, and no second
-        # NT36xxx touchscreen claiming this panel. Reapply identically on GCC fallback.
-        configure_recovery_touchscreen() {
+        # minimum FT8756 stack and EROFS filesystem support for Android ROMs.
+        # Reapply identically on GCC fallback.
+        configure_recovery_features() {
           ./scripts/config --file out/.config \
             --enable TOUCHSCREEN_COMMON \
             --enable TOUCHSCREEN_FTS_SPI \
+            --enable EROFS_FS \
+            --enable EROFS_FS_XATTR \
+            --enable EROFS_FS_POSIX_ACL \
+            --enable EROFS_FS_SECURITY \
+            --enable EROFS_FS_ZIP \
             --disable TOUCHSCREEN_NT36xxx_HOSTDL_SPI \
             --disable TOUCHSCREEN_AAABBB_TOUCHFEATURE
           make O=out ARCH=arm64 olddefconfig
-          grep -E '^(CONFIG_TOUCHSCREEN_COMMON|CONFIG_TOUCHSCREEN_FTS_SPI|# CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI is not set|CONFIG_TOUCHSCREEN_AAABBB_TOUCHFEATURE)' out/.config || true
+          grep -E '^(CONFIG_TOUCHSCREEN_COMMON|CONFIG_TOUCHSCREEN_FTS_SPI|CONFIG_EROFS_FS(=|_)|# CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI is not set|CONFIG_TOUCHSCREEN_AAABBB_TOUCHFEATURE)' out/.config || true
+          if ! grep -qx 'CONFIG_EROFS_FS=y' out/.config || ! grep -qx 'CONFIG_EROFS_FS_ZIP=y' out/.config; then
+            echo "::error::EROFS filesystem or compressed-EROFS support is not enabled in the final kernel config"
+            exit 1
+          fi
         }
-        configure_recovery_touchscreen
+        configure_recovery_features
 
         show_kernel_failure_context() {
           local errors
@@ -259,7 +268,7 @@ jobs:
           show_kernel_failure_context
           rm -rf out
           make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
-          configure_recovery_touchscreen
+          configure_recovery_features
           ./scripts/config --file out/.config \
             --enable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 2>/dev/null || true
           make O=out ARCH=arm64 olddefconfig
