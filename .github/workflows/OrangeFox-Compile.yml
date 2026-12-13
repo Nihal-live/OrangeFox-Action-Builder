@@ -9,8 +9,9 @@ name: OrangeFox - Build (miatoll + patched kernel)
 # Extra over the stock template:
 #   - BUILD_MODE: full = patched kernel + recovery | kernel-only = just
 #     Image.gz-dtb (manual install) | recovery-only = old behaviour
-#   - builds the kernel from KERNEL_REPO/KERNEL_BRANCH, applies every
-#     *.patch found in PATCH_DIR (put your patches/ folder in repo root)
+#   - builds the kernel from KERNEL_REPO/KERNEL_BRANCH and overlays the
+#     pinned Yuki FT8756 touchscreen driver plus its required LCT helpers
+#   - keeps Imperial-X's recovery defconfig except for the minimal touch stack
 #   - backports OrangeFox commit fd98f33a (keyboard + hardware control fix)
 #   - verbose diagnostics (branches, product names, kernel config, patch result)
 #   - uploads build.log + output images + kernel zip as artifacts (even on failure)
@@ -91,9 +92,10 @@ env:
   KERNEL_REPO: https://github.com/RiteshSahany/kernel_xiaomi_sm6250.git
   KERNEL_BRANCH: 16-24012026
   KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
-  # Folder in THIS repo with *.patch files (applied in sorted order).
-  # Empty string = build without patches.
-  PATCH_DIR: patches
+  # Source port applied on the Imperial-X base before its build.
+  TOUCHSCREEN_PORT_INSTALLER: ports/yuki-touchscreen/install.sh
+  # No extra ad-hoc patches: driver provenance and port are tracked under ports/.
+  PATCH_DIR: ''
   # Was an input before; change to boot / vendorboot if needed
   BUILD_TARGET: recovery
   # ------------------------------------------------------------------
@@ -181,7 +183,11 @@ jobs:
         cd "${GITHUB_WORKSPACE}/kernel_src"
         git log -1 --oneline
 
-        # ---- apply patches ----
+        # Overlay the complete pinned Yuki FT8756 driver and only its required
+        # LCT helper services onto Imperial-X. Keep the rest of Imperial-X.
+        bash "${GITHUB_WORKSPACE}/${TOUCHSCREEN_PORT_INSTALLER}" "$PWD"
+
+        # ---- apply optional patches ----
         if [ -n "$PATCH_DIR" ]; then
           PD="${GITHUB_WORKSPACE}/${PATCH_DIR}"
           if [ ! -d "$PD" ]; then
@@ -213,6 +219,20 @@ jobs:
         # ---- configure + build (clang first, gcc fallback) ----
         make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
 
+        # Keep the proven Imperial-X recovery defconfig intact except for the
+        # minimum FT8756 stack: Yuki driver, its helper services, and no second
+        # NT36xxx touchscreen claiming this panel. Reapply identically on GCC fallback.
+        configure_recovery_touchscreen() {
+          ./scripts/config --file out/.config \
+            --enable TOUCHSCREEN_COMMON \
+            --enable TOUCHSCREEN_FTS_SPI \
+            --disable TOUCHSCREEN_NT36xxx_HOSTDL_SPI \
+            --disable TOUCHSCREEN_AAABBB_TOUCHFEATURE
+          make O=out ARCH=arm64 olddefconfig
+          grep -E '^(CONFIG_TOUCHSCREEN_COMMON|CONFIG_TOUCHSCREEN_FTS_SPI|# CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI is not set|CONFIG_TOUCHSCREEN_AAABBB_TOUCHFEATURE)' out/.config || true
+        }
+        configure_recovery_touchscreen
+
         # cross-binutils on ubuntu-22.04 predates DWARF5: clang's default
         # debug-info format trips "Unrecognized form: 0x22/0x23" warnings
         # from objdump on every object file (via recordmcount), which can
@@ -228,6 +248,7 @@ jobs:
           echo "::warning::clang build failed -> retrying with gcc (clean output dir)"
           rm -rf out
           make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
+          configure_recovery_touchscreen
           ./scripts/config --file out/.config \
             --enable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 2>/dev/null || true
           make O=out ARCH=arm64 olddefconfig
