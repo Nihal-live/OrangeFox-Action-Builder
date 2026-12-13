@@ -464,7 +464,7 @@ jobs:
         grep -rn -E "PREBUILT_KERNEL|KERNEL_SOURCE|TARGET_KERNEL_CONFIG|BOARD_KERNEL_IMAGE_NAME|BOARD_INCLUDE_DTB|BOARD_PREBUILT_DTB" ${{ inputs.DEVICE_PATH }} | head -20
         ls -la ${{ inputs.DEVICE_PATH }}/prebuilt 2>/dev/null
         echo "===== hardware control flags in tree ====="
-        grep -rIn -i "HARDWARE_CONTROL" vendor/recovery bootable/recovery ${{ inputs.DEVICE_PATH }} 2>/dev/null | head -20
+        grep -rIn -i "HARDWARE_CONTROL" vendor/recovery bootable/recovery ${{ inputs.DEVICE_PATH }} 2>/dev/null | head -20 || true
 
     - name: Building OrangeFox
       if: inputs.BUILD_MODE != 'kernel-only'
@@ -473,16 +473,55 @@ jobs:
         set +e
         source build/envsetup.sh
         export ALLOW_MISSING_DEPENDENCIES=true
-        export USE_CCACHE=1
-        export CCACHE_EXEC=$(which ccache)
-        export CCACHE_DIR=$HOME/.ccache
-        set -e
-        set -o pipefail
         N="${{ inputs.DEVICE_NAME }}"
-        {
-          lunch twrp_${N}-eng || lunch fox_${N}-eng
-          mka adbd ${BUILD_TARGET}image
-        } 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+
+        # Some runners hit a transient "Read-only file system" error from
+        # ccache mid-build (its tmp dir write fails even though df showed
+        # plenty of free space at job start -- a runner-VM disk hiccup, not
+        # anything our patches/tree did). That kills ninja outright even
+        # though the real fix -- just not using ccache -- is harmless for a
+        # recovery-only build this small. Retry once with ccache off if we
+        # see that exact signature; any other failure is reported as-is.
+        attempt=1
+        max_attempts=2
+        use_ccache=1
+        while [ "$attempt" -le "$max_attempts" ]; do
+          if [ "$use_ccache" = "1" ]; then
+            export USE_CCACHE=1
+            export CCACHE_EXEC=$(which ccache)
+            export CCACHE_DIR=$HOME/.ccache
+            echo "== build attempt $attempt (ccache on) =="
+          else
+            export USE_CCACHE=0
+            unset CCACHE_EXEC CCACHE_DIR
+            echo "== build attempt $attempt (ccache off) =="
+          fi
+
+          (
+            set -e
+            set -o pipefail
+            lunch twrp_${N}-eng || lunch fox_${N}-eng
+            mka adbd ${BUILD_TARGET}image
+          ) 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+          RC=${PIPESTATUS[0]}
+
+          if [ "$RC" -eq 0 ]; then
+            echo "build succeeded on attempt $attempt"
+            break
+          fi
+          if [ "$attempt" -eq "$max_attempts" ]; then
+            echo "::error::build failed after $max_attempts attempt(s)"
+            exit "$RC"
+          fi
+          if grep -qE "ccache: error|Read-only file system" "${GITHUB_WORKSPACE}/build.log"; then
+            echo "::warning::ccache/filesystem hiccup detected mid-build, retrying once without ccache"
+            use_ccache=0
+          else
+            echo "::error::build failed for a reason unrelated to ccache, not retrying"
+            exit "$RC"
+          fi
+          attempt=$((attempt+1))
+        done
 
     - name: Save ccache
       if: always() && inputs.BUILD_MODE != 'kernel-only'
