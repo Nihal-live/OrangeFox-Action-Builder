@@ -52,6 +52,14 @@ on:
         description: 'Specify your Device Codename'
         required: true
         default: 'miatoll'
+      KERNEL_REPO:
+        description: 'Kernel source repository (Imperial-X or Erabous_Kernel for the source-build test)'
+        required: true
+        default: 'https://github.com/RiteshSahany/kernel_xiaomi_sm6250.git'
+      KERNEL_BRANCH:
+        description: 'Kernel source branch'
+        required: true
+        default: '16-24012026'
       KERNEL_ZIP:
         description: 'Kernel zip path/folder in this repo, or the public Erabous GitHub release zip URL. Ignored in full mode (fresh kernel wins). Empty = keep tree kernel'
         required: false
@@ -75,6 +83,21 @@ on:
         default: false
         type: boolean
 
+  workflow_call:
+    inputs:
+      BUILD_MODE: { type: string, required: false, default: 'full' }
+      MANIFEST_BRANCH: { type: string, required: false, default: '12.1' }
+      DEVICE_TREE: { type: string, required: false, default: 'https://gitlab.com/OrangeFox/device/miatoll.git' }
+      DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_12.1' }
+      DEVICE_PATH: { type: string, required: false, default: 'device/xiaomi/miatoll' }
+      DEVICE_NAME: { type: string, required: false, default: 'miatoll' }
+      KERNEL_REPO: { type: string, required: false, default: 'https://github.com/RiteshSahany/kernel_xiaomi_sm6250.git' }
+      KERNEL_BRANCH: { type: string, required: false, default: '16-24012026' }
+      KERNEL_ZIP: { type: string, required: false, default: '' }
+      KERNEL_VARIANT: { type: string, required: false, default: 'both' }
+      OVERRIDE_DIR: { type: string, required: false, default: '' }
+      RELEASE: { type: boolean, required: false, default: false }
+
 concurrency:
   group: orangefox-build-${{ github.ref }}
   cancel-in-progress: true
@@ -88,9 +111,10 @@ env:
   FIX_SHA: fd98f33a722bd0bd52034f170bb91e2862654d6b
   FIX_REMOTE: https://gitlab.com/OrangeFox/bootable/Recovery.git
   # ---------------- kernel build settings (edit here) ----------------
-  # Kernel source for BUILD_MODE=full / kernel-only
-  KERNEL_REPO: https://github.com/RiteshSahany/kernel_xiaomi_sm6250.git
-  KERNEL_BRANCH: 16-24012026
+  # Kernel source for BUILD_MODE=full / kernel-only.
+  KERNEL_REPO: ${{ inputs.KERNEL_REPO }}
+  KERNEL_BRANCH: ${{ inputs.KERNEL_BRANCH }}
+  KERNEL_CACHE_FLAVOR: source
   KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
   # Source port applied on the Imperial-X base before its build.
   TOUCHSCREEN_PORT_INSTALLER: ports/yuki-touchscreen/install.sh
@@ -147,9 +171,16 @@ jobs:
       uses: actions/cache/restore@v4
       with:
         path: /home/runner/.ccache-kernel
-        key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
+        key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
         restore-keys: |
-          kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.KERNEL_BRANCH }}-
+          kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-
+
+    - name: Restore Erabous Neutron Clang cache
+      if: inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
+      uses: actions/cache/restore@v4
+      with:
+        path: /home/runner/neutron-clang
+        key: neutron-clang-${{ runner.os }}-06092026
 
     - name: Build kernel (clone + patches + Image.gz-dtb)
       if: inputs.BUILD_MODE != 'recovery-only'
@@ -158,8 +189,30 @@ jobs:
         exec > >(tee -a "${GITHUB_WORKSPACE}/kernel_build.log") 2>&1
         echo "=== kernel build: mode=${{ inputs.BUILD_MODE }} repo=$KERNEL_REPO branch=$KERNEL_BRANCH ==="
         sudo apt-get update -qq
-        sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zip \
+        sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zip zstd \
           ccache clang lld llvm gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+        if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
+          CLANG="$NEUTRON_DIR/bin/clang"
+          if [ ! -x "$CLANG" ]; then
+            TARBALL="${RUNNER_TEMP}/neutron-clang-${NEUTRON_TAG}.tar.zst"
+            URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/${NEUTRON_TAG}/neutron-clang-${NEUTRON_TAG}.tar.zst"
+            curl -fL --retry 5 --retry-delay 5 --connect-timeout 20 -o "$TARBALL" "$URL"
+            rm -rf "$NEUTRON_DIR" && mkdir -p "$NEUTRON_DIR"
+            tar --use-compress-program=unzstd -xf "$TARBALL" -C "$NEUTRON_DIR"
+            if [ ! -x "$CLANG" ]; then
+              FOUND=$(find "$NEUTRON_DIR" -maxdepth 4 -type f -path '*/bin/clang' | head -1)
+              [ -n "$FOUND" ] || { echo "::error::Neutron archive has no bin/clang"; exit 1; }
+              NEUTRON_DIR=$(dirname "$(dirname "$FOUND")")
+              CLANG="$NEUTRON_DIR/bin/clang"
+            fi
+          fi
+          for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip; do
+            [ -x "$NEUTRON_DIR/bin/$tool" ] || { echo "::error::Neutron is missing bin/$tool"; exit 1; }
+          done
+          "$CLANG" --version | head -2
+          export PATH="$NEUTRON_DIR/bin:$PATH"
+        fi
 
         # ccache for the kernel build. Debian/Ubuntu's ccache package only
         # masquerades a fixed set of compiler names (cc/gcc/g++/clang/...),
@@ -231,15 +284,29 @@ jobs:
             --enable EROFS_FS_POSIX_ACL \
             --enable EROFS_FS_SECURITY \
             --enable EROFS_FS_ZIP \
+            --enable RD_GZIP \
+            --enable RD_BZIP2 \
+            --enable RD_LZMA \
+            --enable RD_XZ \
+            --enable RD_LZO \
             --enable RD_LZ4 \
+            --enable HZ_300 \
+            --enable IOSCHED_DEADLINE \
+            --enable CPU_FREQ_GOV_SCHEDUTIL \
+            --enable BLK_DEV_THROTTLING \
             --disable TOUCHSCREEN_NT36xxx_HOSTDL_SPI \
             --disable TOUCHSCREEN_AAABBB_TOUCHFEATURE
           make O=out ARCH=arm64 olddefconfig
           grep -E '^(CONFIG_TOUCHSCREEN_COMMON|CONFIG_TOUCHSCREEN_FTS_SPI|CONFIG_EROFS_FS(=|_)|CONFIG_RD_LZ4|# CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI is not set|CONFIG_TOUCHSCREEN_AAABBB_TOUCHFEATURE)' out/.config || true
-          if ! grep -qx 'CONFIG_EROFS_FS=y' out/.config || ! grep -qx 'CONFIG_EROFS_FS_ZIP=y' out/.config || ! grep -qx 'CONFIG_RD_LZ4=y' out/.config; then
-            echo "::error::EROFS or LZ4 initramfs support is not enabled in the final kernel config"
-            exit 1
-          fi
+          for required in CONFIG_EROFS_FS CONFIG_EROFS_FS_ZIP CONFIG_RD_GZIP CONFIG_RD_BZIP2 CONFIG_RD_LZMA CONFIG_RD_XZ CONFIG_RD_LZO CONFIG_RD_LZ4; do
+            if ! grep -qx "${required}=y" out/.config; then
+              echo "::error::Required recovery filesystem/ramdisk compression option ${required}=y is absent from the final config"
+              exit 1
+            fi
+          done
+          # Report the requested tuning options without making unrelated
+          # scheduler/governor options a hard compatibility requirement.
+          grep -E '^(CONFIG_HZ_300|CONFIG_IOSCHED_DEADLINE|CONFIG_CPU_FREQ_GOV_SCHEDUTIL|CONFIG_BLK_DEV_THROTTLING)=' out/.config || true
         }
         configure_recovery_features
 
@@ -265,8 +332,12 @@ jobs:
              CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb; then
           echo "toolchain: clang"
         else
-          echo "::warning::clang build failed -> retrying with gcc (clean output dir)"
           show_kernel_failure_context
+          if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
+            echo "::error::Erabous requires its configured Clang/ThinLTO/Polly toolchain; GCC fallback is not compatible"
+            exit 1
+          fi
+          echo "::warning::clang build failed -> retrying with gcc (clean output dir)"
           rm -rf out
           make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
           configure_recovery_features
@@ -320,6 +391,13 @@ jobs:
         echo "=== kernel artifact ready ==="
         ls -la "${GITHUB_WORKSPACE}/kernel_out"
 
+    - name: Save Erabous Neutron Clang cache
+      if: success() && inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
+      uses: actions/cache/save@v4
+      with:
+        path: /home/runner/neutron-clang
+        key: neutron-clang-${{ runner.os }}-06092026
+
     - name: Ensure kernel ccache dir exists
       # Belt-and-suspenders: guarantee the path exists even if the build
       # step died before ccache itself ever created it, so the cache/save
@@ -333,7 +411,7 @@ jobs:
       uses: actions/cache/save@v4
       with:
         path: /home/runner/.ccache-kernel
-        key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
+        key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
 
     - name: Kernel ccache stats
       if: always() && inputs.BUILD_MODE != 'recovery-only'
