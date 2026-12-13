@@ -467,6 +467,12 @@ jobs:
         zip -qry "kernel-Image.gz-dtb-${{ github.run_id }}.zip" kernel_out
         echo "=== kernel artifact ready ==="
         ls -la "${GITHUB_WORKSPACE}/kernel_out"
+        # The full recovery manifest needs the same runner disk. Kernel object
+        # files are disposable after the Image and dtbs are copied/artifacted;
+        # retaining this large O=out tree caused the runner to run out of disk.
+        du -sh "${GITHUB_WORKSPACE}/kernel_src" 2>/dev/null || true
+        rm -rf "${GITHUB_WORKSPACE}/kernel_src"
+        df -h "${GITHUB_WORKSPACE}"
 
     - name: Save Erabous Neutron Clang cache
       if: success() && inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
@@ -474,6 +480,12 @@ jobs:
       with:
         path: /home/runner/neutron-clang
         key: neutron-clang-${{ runner.os }}-06092026
+
+    - name: Free kernel-only Neutron toolchain space
+      if: always() && inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
+      run: |
+        rm -rf "$NEUTRON_DIR"
+        df -h "$GITHUB_WORKSPACE"
 
     - name: Ensure kernel ccache dir exists
       # Belt-and-suspenders: guarantee the path exists even if the build
