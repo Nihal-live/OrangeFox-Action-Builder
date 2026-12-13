@@ -381,16 +381,40 @@ jobs:
           --enable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 2>/dev/null || true
         make O=out ARCH=arm64 olddefconfig
 
-        if make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+        if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
+          # Erabous uses Clang ThinLTO/Polly and requires LLVM binutils too.
+          # In particular, linking vDSO bitcode with distro GNU ld fails;
+          # mirror the toolchain arguments used by Erabous's own build script.
+          ERABOUS_MAKE_ARGS=(
+            O=out ARCH=arm64 LLVM=1 LLVM_IAS=1
+            CC="$CCACHE_BIN_DIR/clang"
+            HOSTCC="$CCACHE_BIN_DIR/clang"
+            HOSTCXX="$NEUTRON_DIR/bin/clang++"
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            LD="$NEUTRON_DIR/bin/ld.lld"
+            AR="$NEUTRON_DIR/bin/llvm-ar"
+            NM="$NEUTRON_DIR/bin/llvm-nm"
+            OBJCOPY="$NEUTRON_DIR/bin/llvm-objcopy"
+            OBJDUMP="$NEUTRON_DIR/bin/llvm-objdump"
+            READELF="$NEUTRON_DIR/bin/llvm-readelf"
+            STRIP="$NEUTRON_DIR/bin/llvm-strip"
+            OBJSIZE="$NEUTRON_DIR/bin/llvm-size"
+            CONFIG_NO_ERROR_ON_MISMATCH=y
+          )
+          if make "${ERABOUS_MAKE_ARGS[@]}" -j"$(nproc)" Image.gz-dtb; then
+            echo "toolchain: Neutron LLVM (Clang + LLD + LLVM binutils)"
+          else
+            show_kernel_failure_context
+            echo "::error::Erabous LLVM/LLD kernel build failed; see compiler annotations above"
+            exit 1
+          fi
+        elif make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
              CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb; then
           echo "toolchain: clang"
         else
-          show_kernel_failure_context
-          if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
-            echo "::error::Erabous requires its configured Clang/ThinLTO/Polly toolchain; GCC fallback is not compatible"
-            exit 1
-          fi
           echo "::warning::clang build failed -> retrying with gcc (clean output dir)"
+          show_kernel_failure_context
           rm -rf out
           make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
           configure_recovery_features
