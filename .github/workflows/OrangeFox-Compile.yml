@@ -233,6 +233,16 @@ jobs:
         }
         configure_recovery_touchscreen
 
+        show_kernel_failure_context() {
+          local errors
+          errors=$(grep -nE 'fatal error:|error:|undefined reference|No rule to make target|Error [0-9]+' "${GITHUB_WORKSPACE}/kernel_build.log" | tail -n 100 || true)
+          echo "===== compiler failure excerpt ====="
+          printf '%s\n' "$errors"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Kernel compiler failure excerpt'; echo '```text'; printf '%s\n' "$errors"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        }
+
         # cross-binutils on ubuntu-22.04 predates DWARF5: clang's default
         # debug-info format trips "Unrecognized form: 0x22/0x23" warnings
         # from objdump on every object file (via recordmcount), which can
@@ -246,14 +256,19 @@ jobs:
           echo "toolchain: clang"
         else
           echo "::warning::clang build failed -> retrying with gcc (clean output dir)"
+          show_kernel_failure_context
           rm -rf out
           make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
           configure_recovery_touchscreen
           ./scripts/config --file out/.config \
             --enable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 2>/dev/null || true
           make O=out ARCH=arm64 olddefconfig
-          make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb
-          echo "toolchain: gcc"
+          if make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb; then
+            echo "toolchain: gcc"
+          else
+            show_kernel_failure_context
+            exit 1
+          fi
         fi
 
         K="out/arch/arm64/boot/Image.gz-dtb"
