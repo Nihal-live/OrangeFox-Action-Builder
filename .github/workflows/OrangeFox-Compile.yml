@@ -537,12 +537,13 @@ jobs:
           sudo rm -rf "$d" &
         done
         wait
+        sudo docker system prune -af --volumes 2>/dev/null || true
         df -h /
 
     - name: Swap Space
       uses: pierotofy/set-swap-space@master
       with:
-        swap-size-gb: 6
+        swap-size-gb: 2
 
     - name: Disk and memory
       run: |
@@ -584,6 +585,11 @@ jobs:
         test -f scripts/setup/android_build_env.sh
         cd scripts
         sudo bash -x setup/android_build_env.sh
+        cd "${GITHUB_WORKSPACE}"
+        rm -rf scripts
+        sudo apt-get clean
+        sudo rm -rf /var/lib/apt/lists/*
+        df -h /
 
     - name: Check device tree branches
       if: inputs.BUILD_MODE != 'kernel-only'
@@ -833,7 +839,7 @@ jobs:
       run: |
         sudo apt-get install -y ccache
         mkdir -p "$CCACHE_DIR"
-        ccache --set-config=max_size=5G
+        ccache --set-config=max_size=2G
         ccache --set-config=compression=true
         ccache --set-config=sloppiness=include_file_mtime,time_macros
         ccache -z
@@ -852,6 +858,12 @@ jobs:
         ls -la ${{ inputs.DEVICE_PATH }}/prebuilt 2>/dev/null
         echo "===== hardware control flags in tree ====="
         grep -rIn -i "HARDWARE_CONTROL" vendor/recovery bootable/recovery ${{ inputs.DEVICE_PATH }} 2>/dev/null | head -20 || true
+
+    - name: Recovery disk headroom
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        df -h /
+        du -sh "${FOX_DIR}" "$CCACHE_DIR" 2>/dev/null || true
 
     - name: Building OrangeFox
       if: inputs.BUILD_MODE != 'kernel-only'
@@ -888,7 +900,7 @@ jobs:
             set -e
             set -o pipefail
             lunch twrp_${N}-eng || lunch fox_${N}-eng
-            mka adbd ${BUILD_TARGET}image
+            mka -j2 adbd ${BUILD_TARGET}image
           ) 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
           RC=${PIPESTATUS[0]}
 
