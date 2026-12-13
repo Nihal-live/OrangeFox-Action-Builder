@@ -1,0 +1,10 @@
+--- a/drivers/input/touchscreen/ft8756_spi/focaltech_flash.c
++++ b/drivers/input/touchscreen/ft8756_spi/focaltech_flash.c
+@@ -1187,6 +1187,6 @@ int fts_fwupg_init(struct fts_ts_data *ts_data)
+ 		return -ENODATA;
+ 	}
+-#if FTS_ESDCHECK_EN
++#if FTS_ESDCHECK_EN && FTS_AUTO_UPGRADE_EN
+ 	fts_esdcheck_switch(DISABLE);
+ #endif
+ 
