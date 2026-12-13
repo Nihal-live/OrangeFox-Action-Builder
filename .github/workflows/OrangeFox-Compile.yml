@@ -269,14 +269,17 @@ jobs:
           echo "PATCH_DIR is empty -> building WITHOUT patches"
         fi
 
-        # Erabous stores KernelSU outside the shallow source checkout and
-        # links drivers/kernelsu to ../KernelSU/kernel. Its own pinned setup
-        # script fetches that source and applies the required 4.14 ports;
-        # without this, Kconfig fails immediately because drivers/kernelsu is
-        # a dangling symlink.
+        # Recovery has no need for KernelSU/root integration. Erabous keeps
+        # KernelSU as a symlink to an external checkout, so remove its Kconfig
+        # and Makefile hooks before configuration rather than fetching or
+        # building the root manager into this recovery kernel.
         if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
-          bash scripts/ksu-nova-erabous-setup.sh
-          test -f drivers/kernelsu/Kconfig || { echo "::error::Erabous KernelSU setup did not populate drivers/kernelsu"; exit 1; }
+          sed -i '/^[[:space:]]*source "drivers\/kernelsu\/Kconfig"[[:space:]]*$/d' drivers/Kconfig
+          sed -i '/CONFIG_KSU.*kernelsu/d' drivers/Makefile
+          if grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || grep -q 'CONFIG_KSU.*kernelsu' drivers/Makefile; then
+            echo "::error::Failed to remove Erabous KernelSU build hooks"
+            exit 1
+          fi
         fi
 
         # ---- configure + build (clang first, gcc fallback) ----
@@ -304,6 +307,8 @@ jobs:
             --enable IOSCHED_DEADLINE \
             --enable CPU_FREQ_GOV_SCHEDUTIL \
             --enable BLK_DEV_THROTTLING \
+            --disable KSU \
+            --disable KSU_SUSFS \
             --disable TOUCHSCREEN_NT36xxx_HOSTDL_SPI \
             --disable TOUCHSCREEN_AAABBB_TOUCHFEATURE
           make O=out ARCH=arm64 olddefconfig
@@ -314,6 +319,12 @@ jobs:
               exit 1
             fi
           done
+          if grep -Eq '^CONFIG_KSU(_[A-Z0-9_]+)?=(y|m)$' out/.config; then
+            echo "::error::KernelSU/root unexpectedly remains enabled in the recovery kernel config"
+            grep -E '^CONFIG_KSU(_[A-Z0-9_]+)?=' out/.config
+            exit 1
+          fi
+          echo "Verified: KernelSU and KernelSU root integration are disabled for recovery"
           # Report the requested tuning options without making unrelated
           # scheduler/governor options a hard compatibility requirement.
           grep -E '^(CONFIG_HZ_300|CONFIG_IOSCHED_DEADLINE|CONFIG_CPU_FREQ_GOV_SCHEDUTIL|CONFIG_BLK_DEV_THROTTLING)=' out/.config || true
