@@ -211,6 +211,32 @@ jobs:
             [ -x "$NEUTRON_DIR/bin/$tool" ] || { echo "::error::Neutron is missing bin/$tool"; exit 1; }
           done
           "$CLANG" --version | head -2
+          # Erabous enables CONFIG_LLVM_POLLY and passes these exact LLVM
+          # flags during compilation. Probe now so unsupported Polly flags
+          # fail clearly before the expensive kernel build starts.
+          POLLY_FLAGS=(
+            -mllvm -polly
+            -mllvm -polly-ast-use-context
+            -mllvm -polly-detect-keep-going
+            -mllvm -polly-invariant-load-hoisting
+            -mllvm -polly-vectorizer=stripmine
+            -mllvm -polly-loopfusion-greedy=1
+            -mllvm -polly-reschedule=1
+            -mllvm -polly-postopts=1
+            -mllvm -polly-scheduling=dynamic
+            -mllvm -polly-scheduling-chunksize=1
+            -mllvm -polly-run-dce
+          )
+          printf 'int probe(int a, int b) { return a * b + 1; }\n' > /tmp/polly-probe.c
+          if ! "$CLANG" -target aarch64-linux-gnu -O2 "${POLLY_FLAGS[@]}" -c /tmp/polly-probe.c -o /tmp/polly-probe.o 2>/tmp/polly-probe.err; then
+            echo "::error::Neutron Clang cannot accept the Polly flags requested by the Erabous defconfig"
+            sed -n '1,35p' /tmp/polly-probe.err
+            while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error title=Polly toolchain probe::$line"
+            done < /tmp/polly-probe.err
+            exit 1
+          fi
+          echo "Neutron Polly flag probe passed"
           export PATH="$NEUTRON_DIR/bin:$PATH"
         fi
 
@@ -333,11 +359,17 @@ jobs:
 
         show_kernel_failure_context() {
           local errors
-          errors=$(grep -nE 'fatal error:|error:|undefined reference|No rule to make target|Error [0-9]+' "${GITHUB_WORKSPACE}/kernel_build.log" | tail -n 100 || true)
+          errors=$(grep -nE 'fatal error:|error:|undefined reference|No rule to make target|Error [0-9]+' "${GITHUB_WORKSPACE}/kernel_build.log" | tail -n 60 || true)
+          tail_context=$(tail -n 45 "${GITHUB_WORKSPACE}/kernel_build.log" || true)
           echo "===== compiler failure excerpt ====="
           printf '%s\n' "$errors"
+          # Check-run annotations can be queried even when the Actions log
+          # archive endpoint is unavailable.
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error title=Kernel compiler diagnostic::$line"
+          done <<< "$errors"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            { echo '### Kernel compiler failure excerpt'; echo '```text'; printf '%s\n' "$errors"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            { echo '### Kernel compiler errors'; echo '```text'; printf '%s\n' "$errors"; echo '```'; echo '### Kernel build tail'; echo '```text'; printf '%s\n' "$tail_context"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
         }
 
