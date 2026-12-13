@@ -131,14 +131,13 @@ env:
   KERNEL_CCACHE_DIR: /home/runner/.ccache-kernel
 
 jobs:
-  build:
-    name: Build OFR by ${{ github.actor }}
+  kernel:
+    name: Build miatoll kernel by ${{ github.actor }}
+    if: inputs.BUILD_MODE != 'recovery-only'
     runs-on: ubuntu-22.04
     timeout-minutes: 350
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     permissions:
-      contents: write
+      contents: read
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -505,6 +504,58 @@ jobs:
     - name: Kernel ccache stats
       if: always() && inputs.BUILD_MODE != 'recovery-only'
       run: CCACHE_DIR="$KERNEL_CCACHE_DIR" ccache -s
+
+    - name: Upload kernel outputs for recovery job
+      if: success()
+      uses: actions/upload-artifact@v4
+      with:
+        name: kernel-output-${{ github.run_id }}
+        path: |
+          kernel_out/
+          kernel-Image.gz-dtb-*.zip
+          kernel_build.log
+        if-no-files-found: error
+        retention-days: 1
+
+  recovery:
+    name: Build OrangeFox recovery by ${{ github.actor }}
+    needs: kernel
+    if: ${{ always() && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    permissions:
+      contents: write
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Fast clean-up (parallel)
+      run: |
+        for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/lib/node_modules; do
+          sudo rm -rf "$d" &
+        done
+        wait
+        df -h /
+
+    - name: Swap Space
+      uses: pierotofy/set-swap-space@master
+      with:
+        swap-size-gb: 12
+
+    - name: Disk and memory
+      run: |
+        df -h
+        free -h
+        nproc
+
+    - name: Download freshly built kernel
+      if: inputs.BUILD_MODE == 'full'
+      uses: actions/download-artifact@v4
+      with:
+        name: kernel-output-${{ github.run_id }}
+        path: ${{ github.workspace }}
 
     - name: Build Environment
       if: inputs.BUILD_MODE != 'kernel-only'
