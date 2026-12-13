@@ -13,11 +13,6 @@ on:
         required: true
         default: 'kernel/Image.gz-dtb'
         type: string
-      mkbootimg_tools:
-        description: 'Directory containing Android unpack_bootimg.py and mkbootimg.py'
-        required: true
-        default: 'kernel/tools/mkbootimg'
-        type: string
 
 permissions:
   contents: read
@@ -30,11 +25,18 @@ jobs:
       - name: Checkout repository files
         uses: actions/checkout@v4
 
+      - name: Checkout Android boot image tools
+        uses: actions/checkout@v4
+        with:
+          repository: LineageOS/android_system_tools_mkbootimg
+          ref: 808ecd09666ffe0ff5800f02af693abce56eb395
+          path: android_mkbootimg_tools
+
       - name: Validate inputs and boot image tools
         env:
           RECOVERY_IMAGE: ${{ inputs.recovery_image }}
           KERNEL_IMAGE: ${{ inputs.kernel_image }}
-          MKBOOTIMG_TOOLS: ${{ inputs.mkbootimg_tools }}
+          MKBOOTIMG_TOOLS: android_mkbootimg_tools
         run: |
           set -euo pipefail
           for path in "$RECOVERY_IMAGE" "$KERNEL_IMAGE"; do
@@ -64,7 +66,7 @@ jobs:
         env:
           RECOVERY_IMAGE: ${{ inputs.recovery_image }}
           KERNEL_IMAGE: ${{ inputs.kernel_image }}
-          MKBOOTIMG_TOOLS: ${{ inputs.mkbootimg_tools }}
+          MKBOOTIMG_TOOLS: android_mkbootimg_tools
         run: |
           set -euo pipefail
           python3 "$GITHUB_WORKSPACE/$MKBOOTIMG_TOOLS/unpack_bootimg.py" \
@@ -81,13 +83,12 @@ jobs:
           log_path, out_dir, mkbootimg, kernel, workspace = sys.argv[1:]
           out_dir = Path(out_dir)
           # The Android unpack_bootimg --format=mkbootimg output is a sequence
-          # of argv tokens. Parse it as data (never eval/shell-execute it).
+          # of argv tokens (no executable name). Parse it as data, never eval it.
           lines = Path(log_path).read_text().splitlines()
-          candidates = [line for line in lines if line.lstrip().startswith("mkbootimg ")]
+          candidates = [line for line in lines if line.lstrip().startswith("--header_version ")]
           if not candidates:
               raise SystemExit("Could not find mkbootimg reconstruction arguments in unpack_bootimg output")
-          argv = shlex.split(candidates[-1].strip())
-          args = argv[1:]
+          args = shlex.split(candidates[-1].strip())
           replaced = False
           i = 0
           while i < len(args):
@@ -107,13 +108,12 @@ jobs:
               raise SystemExit("Recovery image did not expose a replaceable --kernel field")
           # Paths emitted by unpack_bootimg refer to files in its output folder.
           # Run mkbootimg there so ramdisk/DTB references resolve as intended.
-          subprocess.run([sys.executable, mkbootimg, *args], cwd=out_dir, check=True)
-
-          images = [p for p in out_dir.iterdir() if p.is_file() and p.name in ("new-boot.img", "boot.img")]
-          if len(images) != 1:
-              raise SystemExit(f"Expected one repacked boot image (new-boot.img or boot.img); found: {[p.name for p in images]}")
+          repacked = out_dir / "repacked-recovery.img"
+          subprocess.run([sys.executable, mkbootimg, *args, "--output", str(repacked)], cwd=out_dir, check=True)
+          if not repacked.is_file():
+              raise SystemExit("mkbootimg did not create the repacked recovery image")
           target = Path(workspace) / "recovery-kernel-replaced.img"
-          target.write_bytes(images[0].read_bytes())
+          target.write_bytes(repacked.read_bytes())
           if target.stat().st_size == 0:
               raise SystemExit("Repacked recovery image is empty")
           print(f"Repacked recovery image: {target} ({target.stat().st_size} bytes)")
@@ -121,7 +121,7 @@ jobs:
 
       - name: Verify image header and publish artifact
         env:
-          MKBOOTIMG_TOOLS: ${{ inputs.mkbootimg_tools }}
+          MKBOOTIMG_TOOLS: android_mkbootimg_tools
           KERNEL_IMAGE: ${{ inputs.kernel_image }}
         run: |
           set -euo pipefail
