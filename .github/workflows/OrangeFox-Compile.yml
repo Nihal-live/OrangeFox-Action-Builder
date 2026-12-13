@@ -97,6 +97,12 @@ env:
   # Was an input before; change to boot / vendorboot if needed
   BUILD_TARGET: recovery
   # ------------------------------------------------------------------
+  # ccache dirs, pinned explicitly (no "~") so every step, and the
+  # cache restore/save actions, all agree on the exact same path.
+  # Kernel and recovery get separate dirs/keys: their object sets are
+  # unrelated, so sharing one 5G cache would just thrash hit rates.
+  CCACHE_DIR: /home/runner/.ccache
+  KERNEL_CCACHE_DIR: /home/runner/.ccache-kernel
 
 jobs:
   build:
@@ -134,6 +140,15 @@ jobs:
     # Kernel: clone KERNEL_REPO @ KERNEL_BRANCH, apply PATCH_DIR/*.patch,
     # build Image.gz-dtb.  Runs for BUILD_MODE = full | kernel-only.
     # ------------------------------------------------------------------
+    - name: Restore kernel ccache
+      if: inputs.BUILD_MODE != 'recovery-only'
+      uses: actions/cache/restore@v4
+      with:
+        path: /home/runner/.ccache-kernel
+        key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
+        restore-keys: |
+          kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.KERNEL_BRANCH }}-
+
     - name: Build kernel (clone + patches + Image.gz-dtb)
       if: inputs.BUILD_MODE != 'recovery-only'
       run: |
@@ -142,7 +157,25 @@ jobs:
         echo "=== kernel build: mode=${{ inputs.BUILD_MODE }} repo=$KERNEL_REPO branch=$KERNEL_BRANCH ==="
         sudo apt-get update -qq
         sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zip \
-          clang lld llvm gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          ccache clang lld llvm gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+        # ccache for the kernel build. Debian/Ubuntu's ccache package only
+        # masquerades a fixed set of compiler names (cc/gcc/g++/clang/...),
+        # which doesn't reliably cover a *cross*-prefixed binary like
+        # aarch64-linux-gnu-gcc. Make our own masquerade symlinks instead
+        # of relying on that, so both the clang path and the gcc-fallback
+        # path get cached regardless of what the distro package covers.
+        export CCACHE_DIR="$KERNEL_CCACHE_DIR"
+        mkdir -p "$CCACHE_DIR"
+        ccache --set-config=max_size=2G
+        ccache --set-config=compression=true
+        CCACHE_BIN_DIR=/tmp/kernel-ccache-bin
+        mkdir -p "$CCACHE_BIN_DIR"
+        for name in clang clang++ aarch64-linux-gnu-gcc aarch64-linux-gnu-g++; do
+          ln -sf "$(command -v ccache)" "$CCACHE_BIN_DIR/$name"
+        done
+        export PATH="$CCACHE_BIN_DIR:$PATH"
+        ccache -z
 
         git clone --depth 1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" "${GITHUB_WORKSPACE}/kernel_src"
         cd "${GITHUB_WORKSPACE}/kernel_src"
@@ -240,6 +273,25 @@ jobs:
         zip -qry "kernel-Image.gz-dtb-${{ github.run_id }}.zip" kernel_out
         echo "=== kernel artifact ready ==="
         ls -la "${GITHUB_WORKSPACE}/kernel_out"
+
+    - name: Ensure kernel ccache dir exists
+      # Belt-and-suspenders: guarantee the path exists even if the build
+      # step died before ccache itself ever created it, so the cache/save
+      # action below never hits a "path does not exist" validation failure
+      # (the exact thing that made every "Cache save failed" warning fire).
+      if: always() && inputs.BUILD_MODE != 'recovery-only'
+      run: mkdir -p "$KERNEL_CCACHE_DIR"
+
+    - name: Save kernel ccache
+      if: always() && inputs.BUILD_MODE != 'recovery-only'
+      uses: actions/cache/save@v4
+      with:
+        path: /home/runner/.ccache-kernel
+        key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
+
+    - name: Kernel ccache stats
+      if: always() && inputs.BUILD_MODE != 'recovery-only'
+      run: CCACHE_DIR="$KERNEL_CCACHE_DIR" ccache -s
 
     - name: Build Environment
       if: inputs.BUILD_MODE != 'kernel-only'
@@ -437,7 +489,7 @@ jobs:
       if: inputs.BUILD_MODE != 'kernel-only'
       uses: actions/cache/restore@v4
       with:
-        path: ~/.ccache
+        path: /home/runner/.ccache
         key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
         restore-keys: |
           ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-
@@ -446,6 +498,7 @@ jobs:
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         sudo apt-get install -y ccache
+        mkdir -p "$CCACHE_DIR"
         ccache --set-config=max_size=5G
         ccache --set-config=compression=true
         ccache --set-config=sloppiness=include_file_mtime,time_macros
@@ -523,11 +576,19 @@ jobs:
           attempt=$((attempt+1))
         done
 
+    - name: Ensure ccache dir exists
+      # Same belt-and-suspenders as the kernel side: whatever happened
+      # during the build, make sure the path is there before the save
+      # action looks for it, so a mid-build hiccup can't turn into a
+      # "Path Validation Error... no cache is being saved" every run.
+      if: always() && inputs.BUILD_MODE != 'kernel-only'
+      run: mkdir -p "$CCACHE_DIR"
+
     - name: Save ccache
       if: always() && inputs.BUILD_MODE != 'kernel-only'
       uses: actions/cache/save@v4
       with:
-        path: ~/.ccache
+        path: /home/runner/.ccache
         key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
 
     - name: ccache stats
