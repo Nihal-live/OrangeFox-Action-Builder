@@ -53,7 +53,7 @@ on:
         required: true
         default: 'miatoll'
       KERNEL_ZIP:
-        description: 'Kernel zip in THIS repo (path to .zip, or a folder: newest .zip is used). Ignored in "full" mode (fresh kernel wins). Empty = keep the tree kernel'
+        description: 'Kernel zip path/folder in this repo, or the public Erabous GitHub release zip URL. Ignored in full mode (fresh kernel wins). Empty = keep tree kernel'
         required: false
         default: ''
       KERNEL_VARIANT:
@@ -220,7 +220,7 @@ jobs:
         make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
 
         # Keep the proven Imperial-X recovery defconfig intact except for the
-        # minimum FT8756 stack and EROFS filesystem support for Android ROMs.
+        # minimum FT8756 stack, EROFS support, and LZ4 ramdisk decompression.
         # Reapply identically on GCC fallback.
         configure_recovery_features() {
           ./scripts/config --file out/.config \
@@ -231,12 +231,13 @@ jobs:
             --enable EROFS_FS_POSIX_ACL \
             --enable EROFS_FS_SECURITY \
             --enable EROFS_FS_ZIP \
+            --enable RD_LZ4 \
             --disable TOUCHSCREEN_NT36xxx_HOSTDL_SPI \
             --disable TOUCHSCREEN_AAABBB_TOUCHFEATURE
           make O=out ARCH=arm64 olddefconfig
-          grep -E '^(CONFIG_TOUCHSCREEN_COMMON|CONFIG_TOUCHSCREEN_FTS_SPI|CONFIG_EROFS_FS(=|_)|# CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI is not set|CONFIG_TOUCHSCREEN_AAABBB_TOUCHFEATURE)' out/.config || true
-          if ! grep -qx 'CONFIG_EROFS_FS=y' out/.config || ! grep -qx 'CONFIG_EROFS_FS_ZIP=y' out/.config; then
-            echo "::error::EROFS filesystem or compressed-EROFS support is not enabled in the final kernel config"
+          grep -E '^(CONFIG_TOUCHSCREEN_COMMON|CONFIG_TOUCHSCREEN_FTS_SPI|CONFIG_EROFS_FS(=|_)|CONFIG_RD_LZ4|# CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI is not set|CONFIG_TOUCHSCREEN_AAABBB_TOUCHFEATURE)' out/.config || true
+          if ! grep -qx 'CONFIG_EROFS_FS=y' out/.config || ! grep -qx 'CONFIG_EROFS_FS_ZIP=y' out/.config || ! grep -qx 'CONFIG_RD_LZ4=y' out/.config; then
+            echo "::error::EROFS or LZ4 initramfs support is not enabled in the final kernel config"
             exit 1
           fi
         }
@@ -444,9 +445,23 @@ jobs:
             fi
           done
         elif [ -n "$KZIP" ]; then
-          SRC="${GITHUB_WORKSPACE}/$KZIP"
-          [ -d "$SRC" ] && SRC=$(ls -t "$SRC"/*.zip | head -1)
-          [ -f "$SRC" ] || { echo "::error::kernel zip not found: $KZIP"; exit 1; }
+          case "$KZIP" in
+            https://github.com/Nihal-live/Erabous_Kernel/releases/download/*)
+              SRC="${RUNNER_TEMP}/external-kernel.zip"
+              echo "Downloading public Erabous kernel asset from $KZIP"
+              curl -fL --retry 5 --retry-delay 3 --connect-timeout 20 -o "$SRC" "$KZIP"
+              ;;
+            https://*)
+              echo "::error::Only public Erabous_Kernel release-asset URLs are accepted for remote KERNEL_ZIP"
+              exit 1
+              ;;
+            *)
+              SRC="${GITHUB_WORKSPACE}/$KZIP"
+              [ -d "$SRC" ] && SRC=$(ls -t "$SRC"/*.zip | head -1)
+              ;;
+          esac
+          [ -s "$SRC" ] || { echo "::error::kernel zip not found or empty: $KZIP"; exit 1; }
+          unzip -tq "$SRC" || { echo "::error::kernel zip failed archive validation"; exit 1; }
           echo "Using kernel zip: $SRC"
           rm -rf /tmp/kz && mkdir /tmp/kz && unzip -q "$SRC" -d /tmp/kz
           echo "== zip contents =="; find /tmp/kz -maxdepth 3 | head -60
