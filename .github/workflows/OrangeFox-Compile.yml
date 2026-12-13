@@ -547,13 +547,49 @@ jobs:
     - name: Set-up Manifest
       if: (inputs.MANIFEST_BRANCH == '11.0' || inputs.MANIFEST_BRANCH == '12.1') && inputs.BUILD_MODE != 'kernel-only'
       run: |
+        set -uo pipefail
+        LOG="${GITHUB_WORKSPACE}/manifest_sync.log"
+        : > "$LOG"
+        df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
         mkdir -p "${GITHUB_WORKSPACE}/OrangeFox"
         cd "${GITHUB_WORKSPACE}/OrangeFox"
         git config --global user.name "${{ github.actor }}"
         git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
-        git clone https://gitlab.com/OrangeFox/sync.git -b master
+        for clone_try in 1 2 3; do
+          if git clone --depth 1 --branch master https://gitlab.com/OrangeFox/sync.git; then
+            break
+          fi
+          rm -rf sync
+          if [ "$clone_try" -eq 3 ]; then
+            echo "::error::Unable to clone OrangeFox sync scripts after 3 attempts"
+            exit 1
+          fi
+          sleep $((clone_try * 10))
+        done
         cd sync
-        ./orangefox_sync.sh --branch ${{ inputs.MANIFEST_BRANCH }} --path "${FOX_DIR}"
+        sync_rc=1
+        for attempt in 1 2; do
+          echo "=== OrangeFox manifest sync attempt $attempt/2 ===" | tee -a "$LOG"
+          timeout --foreground --signal=TERM --kill-after=60 18m \
+            ./orangefox_sync.sh --branch "${{ inputs.MANIFEST_BRANCH }}" --path "${FOX_DIR}" 2>&1 | tee -a "$LOG"
+          sync_rc=${PIPESTATUS[0]}
+          if [ "$sync_rc" -eq 0 ]; then
+            break
+          fi
+          echo "Manifest sync attempt $attempt failed (exit $sync_rc); disk status:" | tee -a "$LOG"
+          df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
+          tail -n 60 "$LOG"
+          if [ "$attempt" -lt 2 ]; then sleep 10; fi
+        done
+        if [ "$sync_rc" -ne 0 ]; then
+          echo "::error::OrangeFox manifest sync failed after retry (exit $sync_rc)"
+          tail -n 30 "$LOG" | while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error title=Manifest sync diagnostic::$line"
+          done
+          exit "$sync_rc"
+        fi
+        echo "Manifest sync completed; disk after sync:" | tee -a "$LOG"
+        df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
 
     - name: Clone Device Tree
       if: inputs.BUILD_MODE != 'kernel-only'
@@ -876,6 +912,7 @@ jobs:
         cp -v "$OUT"/recovery.img "$OUT"/boot.img "$OUT"/vendor_boot.img "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         cp -v "${GITHUB_WORKSPACE}/build.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         cp -v "${GITHUB_WORKSPACE}/build_environment.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/manifest_sync.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         (cd "${FOX_DIR}/bootable/recovery" && git --no-pager diff HEAD~1 -- gui/pages.cpp > "${GITHUB_WORKSPACE}/artifacts/pages.cpp.patch" 2>/dev/null) || true
         ls -la "${GITHUB_WORKSPACE}/artifacts"
 
