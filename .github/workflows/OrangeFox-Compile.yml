@@ -9,8 +9,9 @@ name: OrangeFox - Build (miatoll + patched kernel)
 # Extra over the stock template:
 #   - BUILD_MODE: full = patched kernel + recovery | kernel-only = just
 #     Image.gz-dtb (manual install) | recovery-only = old behaviour
-#   - builds the kernel from KERNEL_REPO/KERNEL_BRANCH, applies every
-#     *.patch found in PATCH_DIR (put your patches/ folder in repo root)
+#   - builds the kernel from KERNEL_REPO/KERNEL_BRANCH and overlays the
+#     pinned Yuki FT8756 touchscreen driver plus its required LCT helpers
+#   - keeps Imperial-X's recovery defconfig except for the minimal touch stack
 #   - backports OrangeFox commit fd98f33a (keyboard + hardware control fix)
 #   - verbose diagnostics (branches, product names, kernel config, patch result)
 #   - uploads build.log + output images + kernel zip as artifacts (even on failure)
@@ -91,9 +92,10 @@ env:
   KERNEL_REPO: https://github.com/RiteshSahany/kernel_xiaomi_sm6250.git
   KERNEL_BRANCH: 16-24012026
   KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
-  # Folder in THIS repo with *.patch files (applied in sorted order).
-  # Empty string = build without patches.
-  PATCH_DIR: patches
+  # Source port applied on the Imperial-X base before its build.
+  TOUCHSCREEN_PORT_INSTALLER: ports/yuki-touchscreen/install.sh
+  # No extra ad-hoc patches: driver provenance and port are tracked under ports/.
+  PATCH_DIR: ''
   # Was an input before; change to boot / vendorboot if needed
   BUILD_TARGET: recovery
   # ------------------------------------------------------------------
@@ -181,7 +183,11 @@ jobs:
         cd "${GITHUB_WORKSPACE}/kernel_src"
         git log -1 --oneline
 
-        # ---- apply patches ----
+        # Overlay the complete pinned Yuki FT8756 driver and only its required
+        # LCT helper services onto Imperial-X. Keep the rest of Imperial-X.
+        bash "${GITHUB_WORKSPACE}/${TOUCHSCREEN_PORT_INSTALLER}" "$PWD"
+
+        # ---- apply optional patches ----
         if [ -n "$PATCH_DIR" ]; then
           PD="${GITHUB_WORKSPACE}/${PATCH_DIR}"
           if [ ! -d "$PD" ]; then
@@ -213,6 +219,30 @@ jobs:
         # ---- configure + build (clang first, gcc fallback) ----
         make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
 
+        # Keep the proven Imperial-X recovery defconfig intact except for the
+        # minimum FT8756 stack: Yuki driver, its helper services, and no second
+        # NT36xxx touchscreen claiming this panel. Reapply identically on GCC fallback.
+        configure_recovery_touchscreen() {
+          ./scripts/config --file out/.config \
+            --enable TOUCHSCREEN_COMMON \
+            --enable TOUCHSCREEN_FTS_SPI \
+            --disable TOUCHSCREEN_NT36xxx_HOSTDL_SPI \
+            --disable TOUCHSCREEN_AAABBB_TOUCHFEATURE
+          make O=out ARCH=arm64 olddefconfig
+          grep -E '^(CONFIG_TOUCHSCREEN_COMMON|CONFIG_TOUCHSCREEN_FTS_SPI|# CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI is not set|CONFIG_TOUCHSCREEN_AAABBB_TOUCHFEATURE)' out/.config || true
+        }
+        configure_recovery_touchscreen
+
+        show_kernel_failure_context() {
+          local errors
+          errors=$(grep -nE 'fatal error:|error:|undefined reference|No rule to make target|Error [0-9]+' "${GITHUB_WORKSPACE}/kernel_build.log" | tail -n 100 || true)
+          echo "===== compiler failure excerpt ====="
+          printf '%s\n' "$errors"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Kernel compiler failure excerpt'; echo '```text'; printf '%s\n' "$errors"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        }
+
         # cross-binutils on ubuntu-22.04 predates DWARF5: clang's default
         # debug-info format trips "Unrecognized form: 0x22/0x23" warnings
         # from objdump on every object file (via recordmcount), which can
@@ -226,13 +256,19 @@ jobs:
           echo "toolchain: clang"
         else
           echo "::warning::clang build failed -> retrying with gcc (clean output dir)"
+          show_kernel_failure_context
           rm -rf out
           make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
+          configure_recovery_touchscreen
           ./scripts/config --file out/.config \
             --enable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 2>/dev/null || true
           make O=out ARCH=arm64 olddefconfig
-          make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb
-          echo "toolchain: gcc"
+          if make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb; then
+            echo "toolchain: gcc"
+          else
+            show_kernel_failure_context
+            exit 1
+          fi
         fi
 
         K="out/arch/arm64/boot/Image.gz-dtb"
@@ -296,10 +332,30 @@ jobs:
     - name: Build Environment
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
-        sudo apt install aria2 -y
-        git clone https://gitlab.com/OrangeFox/misc/scripts.git -b master
+        set -Eeuo pipefail
+        LOG="${GITHUB_WORKSPACE}/build_environment.log"
+        exec > >(tee -a "$LOG") 2>&1
+        trap 'rc=$?; trap - ERR; echo "::error::Build Environment failed at line ${LINENO} (exit $rc)"; if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then { echo "### Build Environment failure"; echo "```text"; tail -n 100 "$LOG"; echo "```"; } >> "$GITHUB_STEP_SUMMARY"; fi; exit "$rc"' ERR
+        echo "Preparing OrangeFox build dependencies"
+        sudo apt-get update
+        sudo apt-get install -y aria2
+        attempt=1
+        while [ "$attempt" -le 3 ]; do
+          echo "Cloning OrangeFox build scripts (attempt $attempt/3)"
+          if git clone --depth 1 --branch master https://gitlab.com/OrangeFox/misc/scripts.git scripts; then
+            break
+          fi
+          rm -rf scripts
+          if [ "$attempt" -eq 3 ]; then
+            echo "::error::Unable to clone OrangeFox build scripts from GitLab after 3 attempts"
+            exit 1
+          fi
+          sleep $((attempt * 10))
+          attempt=$((attempt + 1))
+        done
+        test -f scripts/setup/android_build_env.sh
         cd scripts
-        sudo bash setup/android_build_env.sh
+        sudo bash -x setup/android_build_env.sh
 
     - name: Check device tree branches
       if: inputs.BUILD_MODE != 'kernel-only'
@@ -599,8 +655,12 @@ jobs:
       if: always() && inputs.BUILD_MODE != 'kernel-only'
       run: |
         OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
-        ls -la "$OUT" 2>/dev/null | head -80
-        find "$OUT" -maxdepth 1 \( -name '*.img' -o -name '*.zip' \) -exec ls -la {} \; 2>/dev/null
+        if [ -d "$OUT" ]; then
+          ls -la "$OUT" 2>/dev/null | head -80 || true
+          find "$OUT" -maxdepth 1 \( -name '*.img' -o -name '*.zip' \) -exec ls -la {} \; 2>/dev/null || true
+        else
+          echo "No product output directory was created ($OUT)"
+        fi
 
     - name: Collect artifacts
       if: always()
@@ -624,6 +684,7 @@ jobs:
         cp -v "$OUT"/OrangeFox*.img "$OUT"/OrangeFox*.zip "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         cp -v "$OUT"/recovery.img "$OUT"/boot.img "$OUT"/vendor_boot.img "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         cp -v "${GITHUB_WORKSPACE}/build.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/build_environment.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
         (cd "${FOX_DIR}/bootable/recovery" && git --no-pager diff HEAD~1 -- gui/pages.cpp > "${GITHUB_WORKSPACE}/artifacts/pages.cpp.patch" 2>/dev/null) || true
         ls -la "${GITHUB_WORKSPACE}/artifacts"
 
