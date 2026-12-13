@@ -29,6 +29,11 @@ so it also cannot establish whether touch reports reached Linux input.
 - Yuki's driver integrates LCT helper services and adds resume/feature handling
   absent from the Imperial-X copy. Those helper implementations are included
   in the port; the unrelated `aaabbb` settings UI remains off.
+- The source also registers a Yuki-only device-level gesture/fingerprint
+  recovery callback (`set_touchpanel_recovery_callback`). It has no definition
+  in the Imperial-X touchscreen tree and is not needed in OrangeFox recovery,
+  so that optional registration is omitted to avoid an unresolved kernel
+  symbol. This is separate from the FT8756 touch reporting/IRQ path.
 - Yuki's driver tree includes additional embedded Huaxing firmware variants.
   Both versions request `/vendor/firmware/focaltech_ts_fw_huaxing.bin` first,
   so the embedded arrays are fallback, not proof of the firmware mismatch.
