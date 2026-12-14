@@ -594,9 +594,9 @@ jobs:
     - name: Swap Space
       uses: pierotofy/set-swap-space@master
       with:
-        # Keep swap for Soong, but reserve disk; 12 GiB previously exhausted
-        # the runner filesystem before the OrangeFox step could finish.
-        swap-size-gb: 8
+        # Preserve additional runner disk: 12 GiB filled it during Soong,
+        # while 8 GiB still failed on runner disk exhaustion. Use 4 GiB here.
+        swap-size-gb: 4
 
     - name: Disk and memory
       run: |
