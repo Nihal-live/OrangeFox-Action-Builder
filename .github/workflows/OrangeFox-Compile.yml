@@ -573,6 +573,14 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4
 
+    # Reference: carlodandan/OrangeFox-Action-Builder uses slimhub_actions
+    # before its Android build. Pin the cleaner and retain host compilers,
+    # Java, Git, and Node needed by the build and GitHub Actions.
+    - name: Slim hosted Ubuntu runner
+      uses: rokibhasansagar/slimhub_actions@c2a6e4317d3de2b623ac7395b05e9d2149e8289b
+      with:
+        retain: "java_tools,compiler_all,vcs,nodejs_npm"
+
     - name: Fast clean-up (parallel)
       run: |
         # Keep only the Android build toolchain. Source sync already consumed
@@ -594,9 +602,9 @@ jobs:
     - name: Swap Space
       uses: pierotofy/set-swap-space@master
       with:
-        # Preserve additional runner disk: 12 GiB filled it during Soong,
-        # while 8 GiB still failed on runner disk exhaustion. Use 4 GiB here.
-        swap-size-gb: 4
+        # Match the 12 GiB swap setting from the known-good build; the
+        # slim runner cleanup above reclaims space before creating swap.
+        swap-size-gb: 12
 
     - name: Disk and memory
       run: |
