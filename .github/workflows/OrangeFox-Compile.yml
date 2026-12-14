@@ -100,7 +100,8 @@ on:
 
 concurrency:
   group: orangefox-build-${{ github.ref }}
-  cancel-in-progress: true
+  # Do not kill a long recovery build if another dispatch is accidentally started.
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -115,6 +116,10 @@ env:
   KERNEL_REPO: ${{ inputs.KERNEL_REPO }}
   KERNEL_BRANCH: ${{ inputs.KERNEL_BRANCH }}
   KERNEL_CACHE_FLAVOR: source
+  # Pin the intended Neutron toolchain explicitly. Without these, the shell
+  # silently fell back to Ubuntu's /bin/clang and the cache path was absent.
+  NEUTRON_TAG: '06092026'
+  NEUTRON_DIR: /home/runner/neutron-clang
   KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
   # Source port applied on the Imperial-X base before its build.
   TOUCHSCREEN_PORT_INSTALLER: ports/yuki-touchscreen/install.sh
@@ -144,11 +149,19 @@ jobs:
 
     - name: Fast clean-up (parallel)
       run: |
-        for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/lib/node_modules; do
+        # The Android source sync left only 8.5 GiB free at recovery build
+        # start. Remove disposable preinstalled toolchains and caches first.
+        for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                 /opt/hostedtoolcache /opt/az /opt/microsoft /usr/local/share/boost \
+                 /usr/share/swift /usr/local/lib/node_modules /usr/local/share/chromium \
+                 /usr/local/share/powershell /usr/local/lib/heroku; do
           sudo rm -rf "$d" &
         done
         wait
+        sudo apt-get clean
+        sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
         df -h /
+        free -h
 
     - name: Swap Space
       uses: pierotofy/set-swap-space@master
@@ -209,6 +222,12 @@ jobs:
           for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip; do
             [ -x "$NEUTRON_DIR/bin/$tool" ] || { echo "::error::Neutron is missing bin/$tool"; exit 1; }
           done
+          RESOLVED_CLANG=$(readlink -f "$CLANG")
+          case "$RESOLVED_CLANG" in
+            "$NEUTRON_DIR"/*) ;;
+            *) echo "::error::Expected Neutron Clang under $NEUTRON_DIR, got $RESOLVED_CLANG"; exit 1 ;;
+          esac
+          echo "Verified Neutron Clang path: $RESOLVED_CLANG"
           "$CLANG" --version | head -2
           # Erabous enables CONFIG_LLVM_POLLY and passes these exact LLVM
           # flags during compilation. Probe now so unsupported Polly flags
@@ -533,12 +552,20 @@ jobs:
 
     - name: Fast clean-up (parallel)
       run: |
-        for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/lib/node_modules; do
+        # Keep only the Android build toolchain. Source sync already consumed
+        # most of the 73 GiB runner disk in the previous attempt.
+        for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                 /opt/hostedtoolcache /opt/az /opt/microsoft /usr/local/share/boost \
+                 /usr/share/swift /usr/local/lib/node_modules /usr/local/share/chromium \
+                 /usr/local/share/powershell /usr/local/lib/heroku; do
           sudo rm -rf "$d" &
         done
         wait
         sudo docker system prune -af --volumes 2>/dev/null || true
+        sudo apt-get clean
+        sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
         df -h /
+        free -h
 
     - name: Swap Space
       uses: pierotofy/set-swap-space@master
@@ -862,8 +889,18 @@ jobs:
     - name: Recovery disk headroom
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
+        set -Eeuo pipefail
         df -h /
+        free -h
         du -sh "${FOX_DIR}" "$CCACHE_DIR" 2>/dev/null || true
+        available_gib=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
+        echo "Available workspace disk: ${available_gib} GiB"
+        if [ -z "$available_gib" ] || [ "$available_gib" -lt 12 ]; then
+          echo "::error::Refusing to start Soong with less than 12 GiB free; clean-up did not leave enough build headroom."
+          df -h /
+          sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -40 || true
+          exit 1
+        fi
 
     - name: Building OrangeFox
       if: inputs.BUILD_MODE != 'kernel-only'
