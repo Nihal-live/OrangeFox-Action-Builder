@@ -543,7 +543,7 @@ jobs:
     - name: Swap Space
       uses: pierotofy/set-swap-space@master
       with:
-        swap-size-gb: 2
+        swap-size-gb: 1
 
     - name: Disk and memory
       run: |
@@ -900,7 +900,7 @@ jobs:
             set -e
             set -o pipefail
             lunch twrp_${N}-eng || lunch fox_${N}-eng
-            mka -j2 adbd ${BUILD_TARGET}image
+            mka -j1 adbd ${BUILD_TARGET}image
           ) 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
           RC=${PIPESTATUS[0]}
 
