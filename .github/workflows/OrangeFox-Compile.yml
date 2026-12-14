@@ -139,7 +139,8 @@ jobs:
   kernel:
     name: Build miatoll kernel by ${{ github.actor }}
     if: inputs.BUILD_MODE != 'recovery-only'
-    runs-on: ubuntu-22.04
+    # Neutron Clang 24 requires GLIBC 2.38; Ubuntu 22.04 ships older GLIBC.
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
       contents: read
