@@ -892,9 +892,11 @@ jobs:
       run: |
         sudo apt-get install -y ccache
         mkdir -p "$CCACHE_DIR"
-        ccache --set-config=max_size=2G
+        # Keep the restored cache from consuming scarce Android build space.
+        ccache --set-config=max_size=1G
         ccache --set-config=compression=true
         ccache --set-config=sloppiness=include_file_mtime,time_macros
+        ccache -c
         ccache -z
 
     - name: Diagnostics (product names, kernel, hardware-control flag)
@@ -921,12 +923,14 @@ jobs:
         du -sh "${FOX_DIR}" "$CCACHE_DIR" 2>/dev/null || true
         available_gib=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
         echo "Available workspace disk: ${available_gib} GiB"
-        # The known-good recovery build used a 12 GiB swap file, which
-        # reduces reported free workspace space. Warn on critically low
-        # remaining space, but don't reject the successful build's baseline.
-        if [ -z "$available_gib" ] || [ "$available_gib" -lt 6 ]; then
-          echo "::warning::Less than 6 GiB remains before Soong; continuing to match the known-good recovery build."
+        # ccache is expendable if workspace headroom is tight: remove its
+        # restored contents below 8 GiB, then report the resulting free space.
+        if [ -z "$available_gib" ] || [ "$available_gib" -lt 8 ]; then
+          echo "::warning::Low disk headroom before Soong; clearing ccache to reclaim build space."
+          ccache -C || true
           df -h /
+          available_gib=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
+          echo "Available workspace disk after ccache clear: ${available_gib} GiB"
           sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -40 || true
         fi
 
@@ -941,6 +945,21 @@ jobs:
         source build/envsetup.sh
         export ALLOW_MISSING_DEPENDENCIES=true
         N="${{ inputs.DEVICE_NAME }}"
+
+        # Record live disk and memory headroom while Soong/Ninja runs, so an
+        # eventual no-space or runner-loss event has recent resource evidence.
+        (
+          while true; do
+            sleep 120
+            {
+              echo "=== live runner resources $(date -Is) ==="
+              df -h "${GITHUB_WORKSPACE}"
+              free -h
+            } | tee -a "${GITHUB_WORKSPACE}/build.log" || true
+          done
+        ) &
+        DISK_MONITOR_PID=$!
+        trap 'kill "$DISK_MONITOR_PID" 2>/dev/null || true; wait "$DISK_MONITOR_PID" 2>/dev/null || true' EXIT
 
         # Some runners hit a transient "Read-only file system" error from
         # ccache mid-build (its tmp dir write fails even though df showed
