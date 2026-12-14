@@ -956,13 +956,15 @@ jobs:
             echo "== build attempt $attempt (ccache off) =="
           fi
 
+          echo "=== attempt $attempt started $(date -Is); host=$(hostname); jobs=$(nproc) ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
           (
             set -e
             set -o pipefail
             lunch twrp_${N}-eng || lunch fox_${N}-eng
             mka -j1 adbd ${BUILD_TARGET}image
-          ) 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+          ) 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
           RC=${PIPESTATUS[0]}
+          echo "=== attempt $attempt finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
 
           if [ "$RC" -eq 0 ]; then
             echo "build succeeded on attempt $attempt"
@@ -980,6 +982,32 @@ jobs:
             exit "$RC"
           fi
           attempt=$((attempt+1))
+        done
+
+    - name: Recovery build failure diagnostics
+      if: failure() && inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        echo '=== Recovery failure diagnostics ==='
+        date -Is
+        df -h
+        free -h
+        OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
+        echo "FOX_DIR=${FOX_DIR}"
+        echo "OUT=${OUT}"
+        if [ -f "${GITHUB_WORKSPACE}/build.log" ]; then
+          echo '=== likely errors from build.log ==='
+          grep -niE 'fatal error:|error:|FAILED:|ninja:|Killed|No space left|Read-only file system|undefined reference|Error [0-9]+' "${GITHUB_WORKSPACE}/build.log" | tail -n 100 || true
+          echo '=== final 160 lines of build.log ==='
+          tail -n 160 "${GITHUB_WORKSPACE}/build.log" || true
+        else
+          echo 'build.log was not created'
+        fi
+        echo '=== recent Soong/Ninja logs ==='
+        find "${FOX_DIR}/out" -type f \( -name 'soong.log' -o -name 'verbose.log' -o -name 'build.ninja' -o -name '*.log' \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 25 || true
+        find "${FOX_DIR}/out" -type f \( -name 'soong.log' -o -name 'verbose.log' \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 5 | cut -d' ' -f2- | while IFS= read -r f; do
+          [ -f "$f" ] || continue
+          echo "=== tail: $f ==="
+          tail -n 100 "$f" || true
         done
 
     - name: Ensure ccache dir exists
