@@ -1,0 +1,19 @@
+version: 2.1
+
+jobs:
+  starter:
+    docker:
+      - image: cimg/base:stable
+    resource_class: medium.gen2
+    steps:
+      - checkout
+      - run:
+          name: Starter pipeline check
+          command: |
+            echo "CircleCI checked out the repository successfully."
+            echo "No repository build, test, or lint command is configured yet."
+
+workflows:
+  starter:
+    jobs:
+      - starter
