@@ -593,7 +593,8 @@ jobs:
     - name: Swap Space
       uses: pierotofy/set-swap-space@master
       with:
-        swap-size-gb: 1
+        # Match the known-good recovery build's swap allocation.
+        swap-size-gb: 12
 
     - name: Disk and memory
       run: |
@@ -964,7 +965,7 @@ jobs:
             set -e
             set -o pipefail
             lunch twrp_${N}-eng || lunch fox_${N}-eng
-            mka -j1 adbd ${BUILD_TARGET}image
+            mka adbd ${BUILD_TARGET}image
           ) 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
           RC=${PIPESTATUS[0]}
           echo "=== attempt $attempt finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
