@@ -16,6 +16,9 @@ echo "Building OrangeFox ${MANIFEST_BRANCH:-12.1} for $DEVICE_NAME"
 df -h /
 sudo apt-get update -qq
 sudo apt-get install -y -qq aria2 ccache python3 git-lfs
+sudo apt-get clean
+sudo rm -rf /var/lib/apt/lists/*
+df -h /
 
 # OrangeFox build environment setup (same upstream helper used by the GHA job).
 mkdir -p "$ROOT/OrangeFox"
@@ -112,3 +115,9 @@ cp -v "$ROOT/build.log" "$ROOT/artifacts/" || true
 cp -v "$ROOT/manifest_sync.log" "$ROOT/artifacts/" || true
 ccache -s | tee "$ROOT/artifacts/ccache-stats.txt"
 [ -n "$(find "$ROOT/artifacts" -maxdepth 1 -type f ! -name '*.log' -print -quit)" ] || { echo 'No recovery image artifact produced'; exit 1; }
+
+echo 'Build passed output checks; cleaning source trees before artifact upload.'
+rm -rf "$FOX_DIR" "$ROOT/OrangeFox" "$ROOT/kernel_out"
+sudo apt-get clean
+sudo rm -rf /var/lib/apt/lists/*
+df -h /

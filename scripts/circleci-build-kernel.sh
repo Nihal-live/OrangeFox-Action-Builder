@@ -16,6 +16,9 @@ echo "Building $KERNEL_REPO@$KERNEL_BRANCH for miatoll"
 df -h /
 sudo apt-get update -qq
 sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zip zstd ccache clang lld llvm gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+sudo apt-get clean
+sudo rm -rf /var/lib/apt/lists/*
+df -h /
 
 TARBALL="${TMPDIR:-/tmp}/neutron-clang-${NEUTRON_TAG}.tar.zst"
 if [ ! -x "$NEUTRON_DIR/bin/clang" ]; then

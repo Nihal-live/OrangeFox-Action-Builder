@@ -19,8 +19,22 @@ jobs:
           keys:
             - neutron-clang-v1-{{ arch }}-06092026
       - run:
+          name: Strict kernel preflight (fail instead of passing a no-op)
+          command: |
+            set -Eeuo pipefail
+            echo "=== CIRCLECI PREFLIGHT: kernel ==="
+            echo "Branch: ${CIRCLE_BRANCH:-unknown}"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Workspace: $PWD"
+            test -s scripts/circleci-build-kernel.sh
+            test -s ports/yuki-touchscreen/install.sh
+            bash -n scripts/circleci-build-kernel.sh
+            ls -l scripts/circleci-build-kernel.sh ports/yuki-touchscreen/install.sh
+            df -h /
+            free -h
+      - run:
           name: Build miatoll kernel with EROFS and LZ4 support
-          command: bash scripts/circleci-build-kernel.sh
+          command: bash -x scripts/circleci-build-kernel.sh
           no_output_timeout: 20m
       - save_cache:
           key: kernel-ccache-v1-{{ arch }}-{{ .Revision }}
@@ -54,8 +68,22 @@ jobs:
           keys:
             - recovery-ccache-v1-{{ arch }}-
       - run:
+          name: Strict recovery preflight (require kernel workspace artifact)
+          command: |
+            set -Eeuo pipefail
+            echo "=== CIRCLECI PREFLIGHT: recovery ==="
+            echo "Branch: ${CIRCLE_BRANCH:-unknown}"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Workspace: $PWD"
+            test -s scripts/circleci-build-recovery.sh
+            test -s kernel_out/Image.gz-dtb
+            bash -n scripts/circleci-build-recovery.sh
+            ls -lh kernel_out/Image.gz-dtb
+            df -h /
+            free -h
+      - run:
           name: Build OrangeFox recovery
-          command: bash scripts/circleci-build-recovery.sh
+          command: bash -x scripts/circleci-build-recovery.sh
           no_output_timeout: 20m
       - save_cache:
           key: recovery-ccache-v1-{{ arch }}-{{ .Revision }}
