@@ -1,19 +1,83 @@
 version: 2.1
 
 jobs:
-  starter:
+  build-kernel:
     docker:
       - image: cimg/base:stable
     resource_class: medium.gen2
+    environment:
+      KERNEL_REPO: https://github.com/Nihal-live/Erabous_Kernel.git
+      KERNEL_BRANCH: main
+      KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
+      NEUTRON_TAG: "06092026"
     steps:
       - checkout
+      - restore_cache:
+          keys:
+            - kernel-ccache-v1-{{ arch }}-
+      - restore_cache:
+          keys:
+            - neutron-clang-v1-{{ arch }}-06092026
       - run:
-          name: Starter pipeline check
-          command: |
-            echo "CircleCI checked out the repository successfully."
-            echo "No repository build, test, or lint command is configured yet."
+          name: Build miatoll kernel with EROFS and LZ4 support
+          command: bash scripts/circleci-build-kernel.sh
+          no_output_timeout: 20m
+      - save_cache:
+          key: kernel-ccache-v1-{{ arch }}-{{ .Revision }}
+          paths:
+            - /home/circleci/.ccache-kernel
+      - save_cache:
+          key: neutron-clang-v1-{{ arch }}-06092026
+          paths:
+            - /home/circleci/neutron-clang
+      - persist_to_workspace:
+          root: .
+          paths:
+            - kernel_out
+            - kernel_build.log
+
+  build-recovery:
+    docker:
+      - image: cimg/base:stable
+    resource_class: medium.gen2
+    environment:
+      MANIFEST_BRANCH: "12.1"
+      DEVICE_TREE: https://gitlab.com/OrangeFox/device/miatoll.git
+      DEVICE_TREE_BRANCH: fox_12.1
+      DEVICE_PATH: device/xiaomi/miatoll
+      DEVICE_NAME: miatoll
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - restore_cache:
+          keys:
+            - recovery-ccache-v1-{{ arch }}-
+      - run:
+          name: Build OrangeFox recovery
+          command: bash scripts/circleci-build-recovery.sh
+          no_output_timeout: 20m
+      - save_cache:
+          key: recovery-ccache-v1-{{ arch }}-{{ .Revision }}
+          paths:
+            - /home/circleci/.ccache
+      - store_artifacts:
+          path: artifacts
+          destination: orangefox-build
+      - store_artifacts:
+          path: recovery_build.log
+          destination: logs/recovery_build.log
+      - store_artifacts:
+          path: manifest_sync.log
+          destination: logs/manifest_sync.log
+      - store_artifacts:
+          path: kernel_build.log
+          destination: logs/kernel_build.log
 
 workflows:
-  starter:
+  build-orangefox:
     jobs:
-      - starter
+      - build-kernel
+      - build-recovery:
+          requires:
+            - build-kernel
