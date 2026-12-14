@@ -197,9 +197,22 @@ jobs:
     - name: Build kernel (clone + patches + Image.gz-dtb)
       if: inputs.BUILD_MODE != 'recovery-only'
       run: |
-        set -e
+        set -Eeuo pipefail
         exec > >(tee -a "${GITHUB_WORKSPACE}/kernel_build.log") 2>&1
+        on_exit() {
+          rc=$?
+          trap - EXIT
+          if [ "$rc" -ne 0 ]; then
+            echo "=== kernel failure diagnostics (exit $rc) ==="
+            tail -n 120 "${GITHUB_WORKSPACE}/kernel_build.log" || true
+            df -h /
+            free -h
+          fi
+          exit "$rc"
+        }
+        trap on_exit EXIT
         echo "=== kernel build: mode=${{ inputs.BUILD_MODE }} repo=$KERNEL_REPO branch=$KERNEL_BRANCH ==="
+        echo "Neutron version=${NEUTRON_TAG:-unset}; requested compiler=${NEUTRON_DIR:-unset}/bin/clang"
         sudo apt-get update -qq
         sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zip zstd \
           ccache clang lld llvm gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
@@ -523,6 +536,15 @@ jobs:
     - name: Kernel ccache stats
       if: always() && inputs.BUILD_MODE != 'recovery-only'
       run: CCACHE_DIR="$KERNEL_CCACHE_DIR" ccache -s
+
+    - name: Upload kernel failure diagnostics
+      if: failure() && inputs.BUILD_MODE != 'recovery-only'
+      uses: actions/upload-artifact@v4
+      with:
+        name: kernel-failure-diagnostics-${{ github.run_id }}
+        path: |
+          kernel_build.log
+        if-no-files-found: warn
 
     - name: Upload kernel outputs for recovery job
       if: success()
