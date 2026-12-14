@@ -926,7 +926,10 @@ jobs:
         fi
 
     - name: Building OrangeFox
+      id: orangefox
       if: inputs.BUILD_MODE != 'kernel-only'
+      # Defer failing the job until after diagnostics and log artifacts run.
+      continue-on-error: true
       run: |
         cd "${FOX_DIR}"
         set +e
@@ -985,7 +988,7 @@ jobs:
         done
 
     - name: Recovery build failure diagnostics
-      if: failure() && inputs.BUILD_MODE != 'kernel-only'
+      if: steps.orangefox.outcome == 'failure' && inputs.BUILD_MODE != 'kernel-only'
       run: |
         echo '=== Recovery failure diagnostics ==='
         date -Is
@@ -1074,6 +1077,12 @@ jobs:
         name: orangefox-${{ inputs.DEVICE_NAME }}-${{ github.run_id }}
         path: artifacts/
         if-no-files-found: warn
+
+    - name: Fail job after preserving recovery diagnostics
+      if: steps.orangefox.outcome == 'failure'
+      run: |
+        echo "::error::OrangeFox build failed; see the uploaded recovery build logs/artifacts and diagnostics above."
+        exit 1
 
     - name: Set Release Properties
       if: success() && inputs.RELEASE && inputs.BUILD_MODE != 'kernel-only'
