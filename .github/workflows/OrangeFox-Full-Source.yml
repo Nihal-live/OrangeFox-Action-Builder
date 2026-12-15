@@ -1,0 +1,47 @@
+name: OrangeFox - Full miatoll source build
+
+# Dedicated entry point for a complete OrangeFox build with a freshly
+# compiled kernel. The called workflow owns the build and cache steps; keeping
+# the existing restore-prefix keys lets repeated runs reuse ccache.
+on:
+  workflow_dispatch:
+    inputs:
+      MANIFEST_BRANCH:
+        description: OrangeFox manifest branch
+        required: true
+        type: choice
+        options: ['12.1', '11.0']
+        default: '12.1'
+      DEVICE_TREE_BRANCH:
+        description: OrangeFox miatoll device-tree branch
+        required: true
+        default: fox_12.1
+      KERNEL_REPO:
+        description: Kernel source repository
+        required: true
+        default: https://github.com/Nihal-live/Erabous_Kernel.git
+      KERNEL_BRANCH:
+        description: Kernel source branch
+        required: true
+        default: main
+      RELEASE:
+        description: Publish the finished recovery as a GitHub release
+        required: true
+        type: boolean
+        default: false
+
+jobs:
+  full-source-build:
+    name: Compile kernel and OrangeFox for miatoll
+    uses: ./.github/workflows/OrangeFox-Compile.yml
+    with:
+      BUILD_MODE: full
+      MANIFEST_BRANCH: ${{ inputs.MANIFEST_BRANCH }}
+      DEVICE_TREE: https://gitlab.com/OrangeFox/device/miatoll.git
+      DEVICE_TREE_BRANCH: ${{ inputs.DEVICE_TREE_BRANCH }}
+      DEVICE_PATH: device/xiaomi/miatoll
+      DEVICE_NAME: miatoll
+      KERNEL_REPO: ${{ inputs.KERNEL_REPO }}
+      KERNEL_BRANCH: ${{ inputs.KERNEL_BRANCH }}
+      KERNEL_VARIANT: fbev2
+      RELEASE: ${{ inputs.RELEASE }}
