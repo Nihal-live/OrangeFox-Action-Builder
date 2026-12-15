@@ -1,13 +1,11 @@
-# Yuki FT8756 touchscreen port for Imperial-X
+# Yuki FT8756 touchscreen port for miatoll.
 
-The recovery build keeps Imperial-X (`RiteshSahany/kernel_xiaomi_sm6250`,
-`16-24012026`) as its kernel base and overlays the pinned Yuki FT8756 driver
-from commit `d3d5b832b54c55618754c4029e7a374d1f156a05`.
+The recovery build keeps Imperial-X (``) as its kernel base and overlays the pinned Yuki FT8756 driver.
 
 `install.sh` replaces the complete `drivers/input/touchscreen/ft8756_spi`
-directory (including Yuki's test and firmware source files) and adds only the
+directory including driver files and adds only the
 six `lct_tp_*` helper implementations referenced by that driver. It does not
-replace the rest of Imperial-X or add Yuki's other touchscreen drivers. The
+replace the rest of kernel tree or add other touchscreen drivers. The
 Imperial-X Kconfig name `TOUCHSCREEN_FTS_SPI` is retained; the optional
 `aaabbb` touch-feature framework stays disabled.
 
@@ -22,8 +20,3 @@ and changes only touchscreen-related settings:
 All other recovery kernel options remain from the Imperial-X defconfig. This
 is intentionally a minimal *touchscreen fragment*, not a replacement minimal
 kernel config that could remove storage, crypto, USB, or recovery dependencies.
-
-The workflow should be run as `kernel-only` first. After the kernel build and
-patch/config checks pass, run `full` to build OrangeFox with the resulting
-kernel. The device log still needs runtime verification; a successful compile
-alone cannot prove panel input works.
