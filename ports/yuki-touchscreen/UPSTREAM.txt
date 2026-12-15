@@ -1,6 +1,0 @@
-Upstream source: https://github.com/Klozz/android_kernel_xiaomi_sm6250/tree/Yuki
-Pinned commit: d3d5b832b54c55618754c4029e7a374d1f156a05
-Port scope: drivers/input/touchscreen/ft8756_spi plus its LCT helper C/header files.
-Integration differences: the Imperial-X kernel uses CONFIG_TOUCHSCREEN_FTS_SPI;
-Yuki uses CONFIG_TOUCHSCREEN_FTS. The port adapts that Kconfig/Makefile symbol.
-Optional aaabbb touch-feature framework and Yuki's device-level gesture recovery callback are not enabled; the latter is absent from Imperial-X and unnecessary in recovery.
