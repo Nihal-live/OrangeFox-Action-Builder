@@ -1,4 +1,4 @@
-name: OrangeFox - Build (miatoll + patched kernel)
+name: OrangeFox - Build (miatoll, schedutil + tuned deadline I/O)
 
 # Credits to:
 # https://github.com/TeamWin
@@ -53,13 +53,13 @@ on:
         required: true
         default: 'miatoll'
       KERNEL_REPO:
-        description: 'Kernel source repository (Imperial-X or Erabous_Kernel for the source-build test)'
+        description: 'Kernel source repository (Erabous for this Miatoll build)'
         required: true
-        default: 'https://github.com/RiteshSahany/kernel_xiaomi_sm6250.git'
+        default: 'https://github.com/Nihal-live/Erabous_Kernel.git'
       KERNEL_BRANCH:
         description: 'Kernel source branch'
         required: true
-        default: '16-24012026'
+        default: 'main'
       KERNEL_ZIP:
         description: 'Kernel zip path/folder in this repo, or the public Erabous GitHub release zip URL. Ignored in full mode (fresh kernel wins). Empty = keep tree kernel'
         required: false
@@ -91,8 +91,8 @@ on:
       DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_12.1' }
       DEVICE_PATH: { type: string, required: false, default: 'device/xiaomi/miatoll' }
       DEVICE_NAME: { type: string, required: false, default: 'miatoll' }
-      KERNEL_REPO: { type: string, required: false, default: 'https://github.com/RiteshSahany/kernel_xiaomi_sm6250.git' }
-      KERNEL_BRANCH: { type: string, required: false, default: '16-24012026' }
+      KERNEL_REPO: { type: string, required: false, default: 'https://github.com/Nihal-live/Erabous_Kernel.git' }
+      KERNEL_BRANCH: { type: string, required: false, default: 'main' }
       KERNEL_ZIP: { type: string, required: false, default: '' }
       KERNEL_VARIANT: { type: string, required: false, default: 'both' }
       OVERRIDE_DIR: { type: string, required: false, default: '' }
@@ -137,10 +137,10 @@ env:
 
 jobs:
   kernel:
-    name: Build miatoll kernel by ${{ github.actor }}
+    name: 🧩 Build miatoll kernel by ${{ github.actor }}
     if: inputs.BUILD_MODE != 'recovery-only'
     # Neutron Clang 24 requires GLIBC 2.38; Ubuntu 22.04 ships older GLIBC.
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
       contents: read
@@ -340,12 +340,36 @@ jobs:
           fi
         fi
 
+        # Erabous already carries its own Miatoll/UFS Deadline profile.
+        # Keep those reviewed source defaults rather than replacing them with
+        # generic values: 100 ms read, 1500 ms write, starvation=4, batch=8.
+        if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
+          python3 - <<'PY_DEADLINE'
+        from pathlib import Path
+        import sys
+        path = Path("block/deadline-iosched.c")
+        text = path.read_text()
+        expected = [
+            "static const int read_expire = HZ / 10;",
+            "static const int write_expire = 3 * HZ / 2;",
+            "static const int writes_starved = 4;",
+            "static const int fifo_batch = 8;",
+        ]
+        for line in expected:
+            if text.count(line) != 1:
+                sys.exit(f"::error::Expected Erabous UFS deadline setting {line!r}; refusing to silently build a different profile")
+        print("Verified Erabous Deadline defaults: read=100 ms, write=1500 ms, writes_starved=4, fifo_batch=8")
+        PY_DEADLINE
+        fi
+
         # ---- configure + build (clang first, gcc fallback) ----
         make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
 
         # Keep the proven Imperial-X recovery defconfig intact except for the
         # minimum FT8756 stack, EROFS support, and LZ4 ramdisk decompression.
-        # Reapply identically on GCC fallback.
+        # Reapply identically on GCC fallback. Keep Erabous' single-queue
+        # writeback throttling and scheduler choices; do not force MQ-only
+        # schedulers onto this legacy 4.14 UFS path.
         configure_recovery_features() {
           ./scripts/config --file out/.config \
             --enable TOUCHSCREEN_COMMON \
@@ -363,7 +387,15 @@ jobs:
             --enable RD_LZ4 \
             --enable HZ_300 \
             --enable IOSCHED_DEADLINE \
+            --enable DEFAULT_DEADLINE \
+            --disable DEFAULT_NOOP \
+            --disable DEFAULT_CFQ \
+            --set-str DEFAULT_IOSCHED "deadline" \
             --enable CPU_FREQ_GOV_SCHEDUTIL \
+            --enable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
+            --enable CPU_FREQ_GOV_PERFORMANCE \
+            --disable CPU_FREQ_DEFAULT_GOV_PERFORMANCE \
+            --enable BLK_WBT \
             --enable BLK_DEV_THROTTLING \
             --disable KSU \
             --disable KSU_SUSFS \
@@ -371,6 +403,37 @@ jobs:
             --disable TOUCHSCREEN_AAABBB_TOUCHFEATURE
           make O=out ARCH=arm64 olddefconfig
           grep -E '^(CONFIG_TOUCHSCREEN_COMMON|CONFIG_TOUCHSCREEN_FTS_SPI|CONFIG_EROFS_FS(=|_)|CONFIG_RD_LZ4|# CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI is not set|CONFIG_TOUCHSCREEN_AAABBB_TOUCHFEATURE)' out/.config || true
+          for required in CONFIG_CPU_FREQ_GOV_SCHEDUTIL CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL; do
+            if ! grep -qx "${required}=y" out/.config; then
+              echo "::error::Required schedutil CPUFreq setting ${required}=y is absent from the final config"
+              exit 1
+            fi
+          done
+          if grep -qx 'CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y' out/.config; then
+            echo "::error::Conflicting performance default remains enabled alongside schedutil"
+            exit 1
+          fi
+          if ! grep -qx 'CONFIG_DEFAULT_DEADLINE=y' out/.config || ! grep -qx 'CONFIG_DEFAULT_IOSCHED="deadline"' out/.config; then
+            echo "::error::Deadline default I/O scheduler was not selected in the final config"
+            exit 1
+          fi
+          for required in CONFIG_IOSCHED_DEADLINE CONFIG_BLK_WBT; do
+            if ! grep -qx "${required}=y" out/.config; then
+              echo "::error::Required legacy Deadline/writeback setting ${required}=y is absent from the final config"
+              exit 1
+            fi
+          done
+          if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
+            if ! grep -qx 'CONFIG_BLK_WBT_SQ=y' out/.config; then
+              echo "::error::Erabous single-queue writeback throttling was not retained"
+              exit 1
+            fi
+            if ! grep -qx 'CONFIG_FAKE_UNAME_5_15=y' out/.config; then
+              echo "::error::Expected Erabous fake uname configuration is absent"
+              exit 1
+            fi
+          fi
+          echo "Verified: schedutil CPU default, Deadline scheduler default, Erabous UFS-specific scheduler profile, writeback throttling, and configured uname spoof"
           for required in CONFIG_EROFS_FS CONFIG_EROFS_FS_ZIP CONFIG_RD_GZIP CONFIG_RD_BZIP2 CONFIG_RD_LZMA CONFIG_RD_XZ CONFIG_RD_LZO CONFIG_RD_LZ4; do
             if ! grep -qx "${required}=y" out/.config; then
               echo "::error::Required recovery filesystem/ramdisk compression option ${required}=y is absent from the final config"
@@ -385,7 +448,7 @@ jobs:
           echo "Verified: KernelSU and KernelSU root integration are disabled for recovery"
           # Report the requested tuning options without making unrelated
           # scheduler/governor options a hard compatibility requirement.
-          grep -E '^(CONFIG_HZ_300|CONFIG_IOSCHED_DEADLINE|CONFIG_CPU_FREQ_GOV_SCHEDUTIL|CONFIG_BLK_DEV_THROTTLING)=' out/.config || true
+          grep -E '^(CONFIG_HZ_300|CONFIG_IOSCHED_DEADLINE|CONFIG_DEFAULT_DEADLINE|CONFIG_DEFAULT_IOSCHED=|CONFIG_CPU_FREQ_GOV_(SCHEDUTIL|PERFORMANCE)|CONFIG_CPU_FREQ_DEFAULT_GOV_(SCHEDUTIL|PERFORMANCE)|CONFIG_FAKE_UNAME_5_15|CONFIG_BLK_WBT(_SQ)?|CONFIG_BLK_DEV_THROTTLING)=' out/.config || true
         }
         configure_recovery_features
 
@@ -560,10 +623,10 @@ jobs:
         retention-days: 1
 
   recovery:
-    name: Build OrangeFox recovery by ${{ github.actor }}
+    name: 🦊 Build OrangeFox recovery by ${{ github.actor }}
     needs: kernel
     if: ${{ always() && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-22.04
     timeout-minutes: 350
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
