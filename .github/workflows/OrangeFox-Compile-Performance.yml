@@ -1,0 +1,1149 @@
+name: OrangeFox - Build (miatoll + patched kernel, performance governor)
+
+# Credits to:
+# https://github.com/TeamWin
+# https://gitlab.com/OrangeFox
+# https://github.com/azwhikaru for Recovery Builder Template
+#
+# Put this file at .github/workflows/OrangeFox-Compile.yml in your fork.
+# Extra over the stock template:
+#   - BUILD_MODE: full = patched kernel + recovery | kernel-only = just
+#     Image.gz-dtb (manual install) | recovery-only = old behaviour
+#   - builds the kernel from KERNEL_REPO/KERNEL_BRANCH and overlays the
+#     pinned Yuki FT8756 touchscreen driver plus its required LCT helpers
+#   - keeps Imperial-X's recovery defconfig except for the minimal touch stack
+#   - backports OrangeFox commit fd98f33a (keyboard + hardware control fix)
+#   - verbose diagnostics (branches, product names, kernel config, patch result)
+#   - uploads build.log + output images + kernel zip as artifacts (even on failure)
+
+on:
+  workflow_dispatch:
+    inputs:
+      BUILD_MODE:
+        description: 'full = kernel+recovery | kernel-only = only Image.gz-dtb | recovery-only = no kernel build'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+        - full
+        - kernel-only
+        - recovery-only
+      MANIFEST_BRANCH:
+        description: 'OrangeFox Manifest Branch'
+        required: true
+        default: '12.1'
+        type: choice
+        options:
+        - 12.1
+        - 11.0
+      DEVICE_TREE:
+        description: 'OrangeFox Device Tree'
+        required: true
+        default: 'https://gitlab.com/OrangeFox/device/miatoll.git'
+      DEVICE_TREE_BRANCH:
+        description: 'OrangeFox Device Tree Branch (verify in the "Check device tree branches" step log)'
+        required: true
+        default: 'fox_12.1'
+      DEVICE_PATH:
+        description: 'Specify your Device Path'
+        required: true
+        default: 'device/xiaomi/miatoll'
+      DEVICE_NAME:
+        description: 'Specify your Device Codename'
+        required: true
+        default: 'miatoll'
+      KERNEL_REPO:
+        description: 'Kernel source repository (Imperial-X or Erabous_Kernel for the source-build test)'
+        required: true
+        default: 'https://github.com/RiteshSahany/kernel_xiaomi_sm6250.git'
+      KERNEL_BRANCH:
+        description: 'Kernel source branch'
+        required: true
+        default: '16-24012026'
+      KERNEL_ZIP:
+        description: 'Kernel zip path/folder in this repo, or the public Erabous GitHub release zip URL. Ignored in full mode (fresh kernel wins). Empty = keep tree kernel'
+        required: false
+        default: ''
+      KERNEL_VARIANT:
+        description: 'Which tree kernel folder to replace (fbev2 = prebuilt/fbev2, default = prebuilt)'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+        - both
+        - fbev2
+        - default
+      OVERRIDE_DIR:
+        description: 'Folder in THIS repo copied over the device tree (same relative paths). Empty = none'
+        required: false
+        default: ''
+      RELEASE:
+        description: 'Also publish a GitHub Release (artifacts are always uploaded)'
+        required: true
+        default: false
+        type: boolean
+
+  workflow_call:
+    inputs:
+      BUILD_MODE: { type: string, required: false, default: 'full' }
+      MANIFEST_BRANCH: { type: string, required: false, default: '12.1' }
+      DEVICE_TREE: { type: string, required: false, default: 'https://gitlab.com/OrangeFox/device/miatoll.git' }
+      DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_12.1' }
+      DEVICE_PATH: { type: string, required: false, default: 'device/xiaomi/miatoll' }
+      DEVICE_NAME: { type: string, required: false, default: 'miatoll' }
+      KERNEL_REPO: { type: string, required: false, default: 'https://github.com/RiteshSahany/kernel_xiaomi_sm6250.git' }
+      KERNEL_BRANCH: { type: string, required: false, default: '16-24012026' }
+      KERNEL_ZIP: { type: string, required: false, default: '' }
+      KERNEL_VARIANT: { type: string, required: false, default: 'both' }
+      OVERRIDE_DIR: { type: string, required: false, default: '' }
+      RELEASE: { type: boolean, required: false, default: false }
+
+concurrency:
+  group: orangefox-build-${{ github.ref }}
+  # Do not kill a long recovery build if another dispatch is accidentally started.
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FOX_DIR: ${{ github.workspace }}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+  FIX_SHA: fd98f33a722bd0bd52034f170bb91e2862654d6b
+  FIX_REMOTE: https://gitlab.com/OrangeFox/bootable/Recovery.git
+  # ---------------- kernel build settings (edit here) ----------------
+  # Kernel source for BUILD_MODE=full / kernel-only.
+  KERNEL_REPO: ${{ inputs.KERNEL_REPO }}
+  KERNEL_BRANCH: ${{ inputs.KERNEL_BRANCH }}
+  KERNEL_CACHE_FLAVOR: source
+  # Pin the intended Neutron toolchain explicitly. Without these, the shell
+  # silently fell back to Ubuntu's /bin/clang and the cache path was absent.
+  NEUTRON_TAG: '06092026'
+  NEUTRON_DIR: /home/runner/neutron-clang
+  KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
+  # Source port applied on the Imperial-X base before its build.
+  TOUCHSCREEN_PORT_INSTALLER: ports/yuki-touchscreen/install.sh
+  # No extra ad-hoc patches: driver provenance and port are tracked under ports/.
+  PATCH_DIR: ''
+  # Was an input before; change to boot / vendorboot if needed
+  BUILD_TARGET: recovery
+  # ------------------------------------------------------------------
+  # ccache dirs, pinned explicitly (no "~") so every step, and the
+  # cache restore/save actions, all agree on the exact same path.
+  # Kernel and recovery get separate dirs/keys: their object sets are
+  # unrelated, so sharing one 5G cache would just thrash hit rates.
+  CCACHE_DIR: /home/runner/.ccache
+  KERNEL_CCACHE_DIR: /home/runner/.ccache-kernel
+
+jobs:
+  kernel:
+    name: Build miatoll kernel by ${{ github.actor }}
+    if: inputs.BUILD_MODE != 'recovery-only'
+    # Neutron Clang 24 requires GLIBC 2.38; Ubuntu 22.04 ships older GLIBC.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Fast clean-up (parallel)
+      run: |
+        # The Android source sync left only 8.5 GiB free at recovery build
+        # start. Remove disposable preinstalled toolchains and caches first.
+        for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                 /opt/hostedtoolcache /opt/az /opt/microsoft /usr/local/share/boost \
+                 /usr/share/swift /usr/local/lib/node_modules /usr/local/share/chromium \
+                 /usr/local/share/powershell /usr/local/lib/heroku; do
+          sudo rm -rf "$d" &
+        done
+        wait
+        sudo apt-get clean
+        sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+        df -h /
+        free -h
+
+    - name: Swap Space
+      uses: pierotofy/set-swap-space@master
+      with:
+        swap-size-gb: 12
+
+    - name: Disk and memory
+      run: |
+        df -h
+        free -h
+        nproc
+
+    # ------------------------------------------------------------------
+    # Kernel: clone KERNEL_REPO @ KERNEL_BRANCH, apply PATCH_DIR/*.patch,
+    # build Image.gz-dtb.  Runs for BUILD_MODE = full | kernel-only.
+    # ------------------------------------------------------------------
+    - name: Restore kernel ccache
+      if: inputs.BUILD_MODE != 'recovery-only'
+      uses: actions/cache/restore@v4
+      with:
+        path: /home/runner/.ccache-kernel
+        key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
+        restore-keys: |
+          kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-
+
+    - name: Restore Erabous Neutron Clang cache
+      if: inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
+      uses: actions/cache/restore@v4
+      with:
+        path: /home/runner/neutron-clang
+        key: neutron-clang-${{ runner.os }}-06092026
+
+    - name: Build kernel (clone + patches + Image.gz-dtb)
+      if: inputs.BUILD_MODE != 'recovery-only'
+      run: |
+        set -Eeuo pipefail
+        exec > >(tee -a "${GITHUB_WORKSPACE}/kernel_build.log") 2>&1
+        on_exit() {
+          rc=$?
+          trap - EXIT
+          if [ "$rc" -ne 0 ]; then
+            echo "=== kernel failure diagnostics (exit $rc) ==="
+            tail -n 120 "${GITHUB_WORKSPACE}/kernel_build.log" || true
+            df -h /
+            free -h
+          fi
+          exit "$rc"
+        }
+        trap on_exit EXIT
+        echo "=== kernel build: mode=${{ inputs.BUILD_MODE }} repo=$KERNEL_REPO branch=$KERNEL_BRANCH ==="
+        echo "Neutron version=${NEUTRON_TAG:-unset}; requested compiler=${NEUTRON_DIR:-unset}/bin/clang"
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zip zstd \
+          ccache clang lld llvm gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+        if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
+          CLANG="$NEUTRON_DIR/bin/clang"
+          if [ ! -x "$CLANG" ]; then
+            TARBALL="${RUNNER_TEMP}/neutron-clang-${NEUTRON_TAG}.tar.zst"
+            URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/${NEUTRON_TAG}/neutron-clang-${NEUTRON_TAG}.tar.zst"
+            curl -fL --retry 5 --retry-delay 5 --connect-timeout 20 -o "$TARBALL" "$URL"
+            rm -rf "$NEUTRON_DIR" && mkdir -p "$NEUTRON_DIR"
+            tar --use-compress-program=unzstd -xf "$TARBALL" -C "$NEUTRON_DIR"
+            if [ ! -x "$CLANG" ]; then
+              FOUND=$(find "$NEUTRON_DIR" -maxdepth 4 -type f -path '*/bin/clang' | head -1)
+              [ -n "$FOUND" ] || { echo "::error::Neutron archive has no bin/clang"; exit 1; }
+              NEUTRON_DIR=$(dirname "$(dirname "$FOUND")")
+              CLANG="$NEUTRON_DIR/bin/clang"
+            fi
+          fi
+          for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip; do
+            [ -x "$NEUTRON_DIR/bin/$tool" ] || { echo "::error::Neutron is missing bin/$tool"; exit 1; }
+          done
+          RESOLVED_CLANG=$(readlink -f "$CLANG")
+          case "$RESOLVED_CLANG" in
+            "$NEUTRON_DIR"/*) ;;
+            *) echo "::error::Expected Neutron Clang under $NEUTRON_DIR, got $RESOLVED_CLANG"; exit 1 ;;
+          esac
+          echo "Verified Neutron Clang path: $RESOLVED_CLANG"
+          "$CLANG" --version | head -2
+          # Erabous enables CONFIG_LLVM_POLLY and passes these exact LLVM
+          # flags during compilation. Probe now so unsupported Polly flags
+          # fail clearly before the expensive kernel build starts.
+          POLLY_FLAGS=(
+            -mllvm -polly
+            -mllvm -polly-ast-use-context
+            -mllvm -polly-detect-keep-going
+            -mllvm -polly-invariant-load-hoisting
+            -mllvm -polly-vectorizer=stripmine
+            -mllvm -polly-loopfusion-greedy=1
+            -mllvm -polly-reschedule=1
+            -mllvm -polly-postopts=1
+            -mllvm -polly-scheduling=dynamic
+            -mllvm -polly-scheduling-chunksize=1
+            -mllvm -polly-run-dce
+          )
+          printf 'int probe(int a, int b) { return a * b + 1; }\n' > /tmp/polly-probe.c
+          if ! "$CLANG" -target aarch64-linux-gnu -O2 "${POLLY_FLAGS[@]}" -c /tmp/polly-probe.c -o /tmp/polly-probe.o 2>/tmp/polly-probe.err; then
+            echo "::error::Neutron Clang cannot accept the Polly flags requested by the Erabous defconfig"
+            sed -n '1,35p' /tmp/polly-probe.err
+            while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error title=Polly toolchain probe::$line"
+            done < /tmp/polly-probe.err
+            exit 1
+          fi
+          echo "Neutron Polly flag probe passed"
+          export PATH="$NEUTRON_DIR/bin:$PATH"
+        fi
+
+        # ccache for the kernel build. Debian/Ubuntu's ccache package only
+        # masquerades a fixed set of compiler names (cc/gcc/g++/clang/...),
+        # which doesn't reliably cover a *cross*-prefixed binary like
+        # aarch64-linux-gnu-gcc. Make our own masquerade symlinks instead
+        # of relying on that, so both the clang path and the gcc-fallback
+        # path get cached regardless of what the distro package covers.
+        export CCACHE_DIR="$KERNEL_CCACHE_DIR"
+        mkdir -p "$CCACHE_DIR"
+        ccache --set-config=max_size=2G
+        ccache --set-config=compression=true
+        CCACHE_BIN_DIR=/tmp/kernel-ccache-bin
+        mkdir -p "$CCACHE_BIN_DIR"
+        for name in clang clang++ aarch64-linux-gnu-gcc aarch64-linux-gnu-g++; do
+          ln -sf "$(command -v ccache)" "$CCACHE_BIN_DIR/$name"
+        done
+        export PATH="$CCACHE_BIN_DIR:$PATH"
+        ccache -z
+
+        git clone --depth 1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" "${GITHUB_WORKSPACE}/kernel_src"
+        cd "${GITHUB_WORKSPACE}/kernel_src"
+        git log -1 --oneline
+
+        # Overlay the complete pinned Yuki FT8756 driver and only its required
+        # LCT helper services onto Imperial-X. Keep the rest of Imperial-X.
+        bash "${GITHUB_WORKSPACE}/${TOUCHSCREEN_PORT_INSTALLER}" "$PWD"
+
+        # ---- apply optional patches ----
+        if [ -n "$PATCH_DIR" ]; then
+          PD="${GITHUB_WORKSPACE}/${PATCH_DIR}"
+          if [ ! -d "$PD" ]; then
+            echo "::error::PATCH_DIR '$PATCH_DIR' not found in this repo (add your patches folder)"
+            exit 1
+          fi
+          shopt -s nullglob
+          PLIST=("$PD"/*.patch)
+          shopt -u nullglob
+          if [ ${#PLIST[@]} -eq 0 ]; then
+            echo "::error::no *.patch files in '$PATCH_DIR' (set PATCH_DIR: '' in the yml to build unpatched)"
+            exit 1
+          fi
+          for p in "${PLIST[@]}"; do
+            echo "== applying $(basename "$p") =="
+            if patch -p1 -N --dry-run < "$p" >/dev/null 2>&1; then
+              patch -p1 -N < "$p"
+            elif patch -p1 -R --dry-run < "$p" >/dev/null 2>&1; then
+              echo "   (already applied, skipping)"
+            else
+              echo "::error::$(basename "$p") does not apply to $KERNEL_BRANCH"
+              exit 1
+            fi
+          done
+        else
+          echo "PATCH_DIR is empty -> building WITHOUT patches"
+        fi
+
+        # Recovery has no need for KernelSU/root integration. Erabous keeps
+        # KernelSU as a symlink to an external checkout, so remove its Kconfig
+        # and Makefile hooks before configuration rather than fetching or
+        # building the root manager into this recovery kernel.
+        if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
+          sed -i '/^[[:space:]]*source "drivers\/kernelsu\/Kconfig"[[:space:]]*$/d' drivers/Kconfig
+          sed -i '/CONFIG_KSU.*kernelsu/d' drivers/Makefile
+          if grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || grep -q 'CONFIG_KSU.*kernelsu' drivers/Makefile; then
+            echo "::error::Failed to remove Erabous KernelSU build hooks"
+            exit 1
+          fi
+        fi
+
+        # ---- configure + build (clang first, gcc fallback) ----
+        make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
+
+        # Keep the proven Imperial-X recovery defconfig intact except for the
+        # minimum FT8756 stack, EROFS support, and LZ4 ramdisk decompression.
+        # Reapply identically on GCC fallback.
+        configure_recovery_features() {
+          ./scripts/config --file out/.config \
+            --enable TOUCHSCREEN_COMMON \
+            --enable TOUCHSCREEN_FTS_SPI \
+            --enable EROFS_FS \
+            --enable EROFS_FS_XATTR \
+            --enable EROFS_FS_POSIX_ACL \
+            --enable EROFS_FS_SECURITY \
+            --enable EROFS_FS_ZIP \
+            --enable RD_GZIP \
+            --enable RD_BZIP2 \
+            --enable RD_LZMA \
+            --enable RD_XZ \
+            --enable RD_LZO \
+            --enable RD_LZ4 \
+            --enable HZ_300 \
+            --enable IOSCHED_DEADLINE \
+            --enable CPU_FREQ_GOV_SCHEDUTIL \
+            --enable CPU_FREQ_GOV_PERFORMANCE \
+            --enable CPU_FREQ_DEFAULT_GOV_PERFORMANCE \
+            --enable BLK_DEV_THROTTLING \
+            --disable KSU \
+            --disable KSU_SUSFS \
+            --disable TOUCHSCREEN_NT36xxx_HOSTDL_SPI \
+            --disable TOUCHSCREEN_AAABBB_TOUCHFEATURE
+          make O=out ARCH=arm64 olddefconfig
+          grep -E '^(CONFIG_TOUCHSCREEN_COMMON|CONFIG_TOUCHSCREEN_FTS_SPI|CONFIG_EROFS_FS(=|_)|CONFIG_RD_LZ4|# CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI is not set|CONFIG_TOUCHSCREEN_AAABBB_TOUCHFEATURE)' out/.config || true
+          for required in CONFIG_CPU_FREQ_GOV_PERFORMANCE CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE; do
+            if ! grep -qx "${required}=y" out/.config; then
+              echo "::error::Required performance CPUFreq governor setting ${required}=y is absent from the final config"
+              exit 1
+            fi
+          done
+          echo "Verified: CPUFreq performance governor is enabled and selected as the default"
+          for required in CONFIG_EROFS_FS CONFIG_EROFS_FS_ZIP CONFIG_RD_GZIP CONFIG_RD_BZIP2 CONFIG_RD_LZMA CONFIG_RD_XZ CONFIG_RD_LZO CONFIG_RD_LZ4; do
+            if ! grep -qx "${required}=y" out/.config; then
+              echo "::error::Required recovery filesystem/ramdisk compression option ${required}=y is absent from the final config"
+              exit 1
+            fi
+          done
+          if grep -Eq '^CONFIG_KSU(_[A-Z0-9_]+)?=(y|m)$' out/.config; then
+            echo "::error::KernelSU/root unexpectedly remains enabled in the recovery kernel config"
+            grep -E '^CONFIG_KSU(_[A-Z0-9_]+)?=' out/.config
+            exit 1
+          fi
+          echo "Verified: KernelSU and KernelSU root integration are disabled for recovery"
+          # Report the requested tuning options without making unrelated
+          # scheduler/governor options a hard compatibility requirement.
+          grep -E '^(CONFIG_HZ_300|CONFIG_IOSCHED_DEADLINE|CONFIG_CPU_FREQ_GOV_(SCHEDUTIL|PERFORMANCE)|CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE|CONFIG_BLK_DEV_THROTTLING)=' out/.config || true
+        }
+        configure_recovery_features
+
+        show_kernel_failure_context() {
+          local errors
+          errors=$(grep -nE 'fatal error:|error:|undefined reference|No rule to make target|Error [0-9]+' "${GITHUB_WORKSPACE}/kernel_build.log" | tail -n 60 || true)
+          tail_context=$(tail -n 45 "${GITHUB_WORKSPACE}/kernel_build.log" || true)
+          echo "===== compiler failure excerpt ====="
+          printf '%s\n' "$errors"
+          # Check-run annotations can be queried even when the Actions log
+          # archive endpoint is unavailable.
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error title=Kernel compiler diagnostic::$line"
+          done <<< "$errors"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Kernel compiler errors'; echo '```text'; printf '%s\n' "$errors"; echo '```'; echo '### Kernel build tail'; echo '```text'; printf '%s\n' "$tail_context"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        }
+
+        # cross-binutils on ubuntu-22.04 predates DWARF5: clang's default
+        # debug-info format trips "Unrecognized form: 0x22/0x23" warnings
+        # from objdump on every object file (via recordmcount), which can
+        # flood the step log past GitHub's limit. Force DWARF4 instead.
+        ./scripts/config --file out/.config \
+          --enable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 2>/dev/null || true
+        make O=out ARCH=arm64 olddefconfig
+
+        if [ "$KERNEL_REPO" = "https://github.com/Nihal-live/Erabous_Kernel.git" ]; then
+          # Erabous uses Clang ThinLTO/Polly and requires LLVM binutils too.
+          # In particular, linking vDSO bitcode with distro GNU ld fails;
+          # mirror the toolchain arguments used by Erabous's own build script.
+          ERABOUS_MAKE_ARGS=(
+            O=out ARCH=arm64 LLVM=1 LLVM_IAS=1
+            CC="$CCACHE_BIN_DIR/clang"
+            HOSTCC="$CCACHE_BIN_DIR/clang"
+            HOSTCXX="$NEUTRON_DIR/bin/clang++"
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            LD="$NEUTRON_DIR/bin/ld.lld"
+            AR="$NEUTRON_DIR/bin/llvm-ar"
+            NM="$NEUTRON_DIR/bin/llvm-nm"
+            OBJCOPY="$NEUTRON_DIR/bin/llvm-objcopy"
+            OBJDUMP="$NEUTRON_DIR/bin/llvm-objdump"
+            READELF="$NEUTRON_DIR/bin/llvm-readelf"
+            STRIP="$NEUTRON_DIR/bin/llvm-strip"
+            OBJSIZE="$NEUTRON_DIR/bin/llvm-size"
+            CONFIG_NO_ERROR_ON_MISMATCH=y
+          )
+          if make "${ERABOUS_MAKE_ARGS[@]}" -j"$(nproc)" Image.gz-dtb; then
+            echo "toolchain: Neutron LLVM (Clang + LLD + LLVM binutils)"
+          else
+            show_kernel_failure_context
+            echo "::error::Erabous LLVM/LLD kernel build failed; see compiler annotations above"
+            exit 1
+          fi
+        elif make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+             CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb; then
+          echo "toolchain: clang"
+        else
+          echo "::warning::clang build failed -> retrying with gcc (clean output dir)"
+          show_kernel_failure_context
+          rm -rf out
+          make O=out ARCH=arm64 "$KERNEL_DEFCONFIG"
+          configure_recovery_features
+          ./scripts/config --file out/.config \
+            --enable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 2>/dev/null || true
+          make O=out ARCH=arm64 olddefconfig
+          if make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz-dtb; then
+            echo "toolchain: gcc"
+          else
+            show_kernel_failure_context
+            exit 1
+          fi
+        fi
+
+        K="out/arch/arm64/boot/Image.gz-dtb"
+        [ -f "$K" ] || { echo "::error::Image.gz-dtb was not produced"; exit 1; }
+        mkdir -p "${GITHUB_WORKSPACE}/kernel_out/dtbs"
+        cp -v "$K" "${GITHUB_WORKSPACE}/kernel_out/"
+        find out/arch/arm64/boot/dts -name '*atoll*.dtb' -exec cp -v {} "${GITHUB_WORKSPACE}/kernel_out/dtbs/" \; 2>/dev/null || true
+
+        # kernel version string (read from the gz stream)
+        python3 - <<'PYEOF'
+        import zlib, re, os
+        p = os.path.join(os.environ['GITHUB_WORKSPACE'], 'kernel_out', 'Image.gz-dtb')
+        data = open(p, 'rb').read()
+        idx = data.find(b'\x1f\x8b\x08')
+        out = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data[idx:])
+        m = re.search(rb'Linux version [^\x00]{0,140}', out)
+        line = m.group(0).decode(errors='replace') if m else 'version not found'
+        print('BUILT:', line)
+        summary = os.environ.get('GITHUB_STEP_SUMMARY')
+        if summary:
+            with open(summary, 'a') as f:
+                f.write(f"### Kernel build\n- **Repo/branch:** {os.environ['KERNEL_REPO']} @ {os.environ['KERNEL_BRANCH']}\n- **Version:** `{line}`\n")
+        PYEOF
+
+        cat > "${GITHUB_WORKSPACE}/kernel_out/WHERE-TO-PUT.txt" <<'WHEOF'
+        Built Image.gz-dtb for miatoll (Imperial-X base + patches).
+
+        MANUAL INSTALL (kernel-only mode):
+          1. Copy Image.gz-dtb into device/xiaomi/miatoll/prebuilt/fbev2/
+             (replace the file; keep that folder's dtbo.img and dtbs/ as they are)
+          2. Commit + push your device tree, then run this workflow with
+             BUILD_MODE = recovery-only.
+          Or: upload this zip to the workflow repo and run with
+             KERNEL_ZIP = <path to this zip>, KERNEL_VARIANT = fbev2,
+             BUILD_MODE = recovery-only.
+        WHEOF
+        cd "${GITHUB_WORKSPACE}"
+        zip -qry "kernel-Image.gz-dtb-${{ github.run_id }}.zip" kernel_out
+        echo "=== kernel artifact ready ==="
+        ls -la "${GITHUB_WORKSPACE}/kernel_out"
+        # The full recovery manifest needs the same runner disk. Kernel object
+        # files are disposable after the Image and dtbs are copied/artifacted;
+        # retaining this large O=out tree caused the runner to run out of disk.
+        du -sh "${GITHUB_WORKSPACE}/kernel_src" 2>/dev/null || true
+        rm -rf "${GITHUB_WORKSPACE}/kernel_src"
+        df -h "${GITHUB_WORKSPACE}"
+
+    - name: Save Erabous Neutron Clang cache
+      if: success() && inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
+      uses: actions/cache/save@v4
+      with:
+        path: /home/runner/neutron-clang
+        key: neutron-clang-${{ runner.os }}-06092026
+
+    - name: Free kernel-only Neutron toolchain space
+      if: always() && inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
+      run: |
+        rm -rf "$NEUTRON_DIR"
+        df -h "$GITHUB_WORKSPACE"
+
+    - name: Ensure kernel ccache dir exists
+      # Belt-and-suspenders: guarantee the path exists even if the build
+      # step died before ccache itself ever created it, so the cache/save
+      # action below never hits a "path does not exist" validation failure
+      # (the exact thing that made every "Cache save failed" warning fire).
+      if: always() && inputs.BUILD_MODE != 'recovery-only'
+      run: mkdir -p "$KERNEL_CCACHE_DIR"
+
+    - name: Save kernel ccache
+      if: always() && inputs.BUILD_MODE != 'recovery-only'
+      uses: actions/cache/save@v4
+      with:
+        path: /home/runner/.ccache-kernel
+        key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
+
+    - name: Kernel ccache stats
+      if: always() && inputs.BUILD_MODE != 'recovery-only'
+      run: CCACHE_DIR="$KERNEL_CCACHE_DIR" ccache -s
+
+    - name: Upload kernel failure diagnostics
+      if: failure() && inputs.BUILD_MODE != 'recovery-only'
+      uses: actions/upload-artifact@v4
+      with:
+        name: kernel-failure-diagnostics-${{ github.run_id }}
+        path: |
+          kernel_build.log
+        if-no-files-found: warn
+
+    - name: Upload kernel outputs for recovery job
+      if: success()
+      uses: actions/upload-artifact@v4
+      with:
+        name: kernel-output-${{ github.run_id }}
+        path: |
+          kernel_out/
+          kernel-Image.gz-dtb-*.zip
+          kernel_build.log
+        if-no-files-found: error
+        retention-days: 1
+
+  recovery:
+    name: Build OrangeFox recovery by ${{ github.actor }}
+    needs: kernel
+    if: ${{ always() && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    permissions:
+      contents: write
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    # Reference: carlodandan/OrangeFox-Action-Builder uses slimhub_actions
+    # before its Android build. Pin the cleaner and retain host compilers,
+    # Java, Git, and Node needed by the build and GitHub Actions.
+    - name: Slim hosted Ubuntu runner
+      uses: rokibhasansagar/slimhub_actions@c2a6e4317d3de2b623ac7395b05e9d2149e8289b
+      with:
+        retain: "java_tools,compiler_all,vcs,nodejs_npm"
+
+    - name: Fast clean-up (parallel)
+      run: |
+        # Keep only the Android build toolchain. Source sync already consumed
+        # most of the 73 GiB runner disk in the previous attempt.
+        for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                 /opt/hostedtoolcache /opt/az /opt/microsoft /usr/local/share/boost \
+                 /usr/share/swift /usr/local/lib/node_modules /usr/local/share/chromium \
+                 /usr/local/share/powershell /usr/local/lib/heroku /home/runner/.cache \
+                 /home/runner/.npm /home/runner/.gradle /root/.cache; do
+          sudo rm -rf "$d" &
+        done
+        wait
+        sudo docker system prune -af --volumes 2>/dev/null || true
+        sudo apt-get clean
+        sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+        df -h /
+        free -h
+
+    - name: Swap Space
+      uses: pierotofy/set-swap-space@master
+      with:
+        # Match the 12 GiB swap setting from the known-good build; the
+        # slim runner cleanup above reclaims space before creating swap.
+        swap-size-gb: 12
+
+    - name: Disk and memory
+      run: |
+        df -h
+        free -h
+        nproc
+
+    - name: Download freshly built kernel
+      if: inputs.BUILD_MODE == 'full'
+      uses: actions/download-artifact@v4
+      with:
+        name: kernel-output-${{ github.run_id }}
+        path: ${{ github.workspace }}
+
+    - name: Build Environment
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -Eeuo pipefail
+        LOG="${GITHUB_WORKSPACE}/build_environment.log"
+        exec > >(tee -a "$LOG") 2>&1
+        trap 'rc=$?; trap - ERR; echo "::error::Build Environment failed at line ${LINENO} (exit $rc)"; if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then { echo "### Build Environment failure"; echo "```text"; tail -n 100 "$LOG"; echo "```"; } >> "$GITHUB_STEP_SUMMARY"; fi; exit "$rc"' ERR
+        echo "Preparing OrangeFox build dependencies"
+        sudo apt-get update
+        sudo apt-get install -y aria2
+        attempt=1
+        while [ "$attempt" -le 3 ]; do
+          echo "Cloning OrangeFox build scripts (attempt $attempt/3)"
+          if git clone --depth 1 --branch master https://gitlab.com/OrangeFox/misc/scripts.git scripts; then
+            break
+          fi
+          rm -rf scripts
+          if [ "$attempt" -eq 3 ]; then
+            echo "::error::Unable to clone OrangeFox build scripts from GitLab after 3 attempts"
+            exit 1
+          fi
+          sleep $((attempt * 10))
+          attempt=$((attempt + 1))
+        done
+        test -f scripts/setup/android_build_env.sh
+        cd scripts
+        sudo bash -x setup/android_build_env.sh
+        cd "${GITHUB_WORKSPACE}"
+        rm -rf scripts
+        sudo apt-get clean
+        sudo rm -rf /var/lib/apt/lists/*
+        df -h /
+
+    - name: Check device tree branches
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -x
+        git ls-remote --heads "${{ inputs.DEVICE_TREE }}" || { echo "::error::cannot reach device tree URL"; exit 1; }
+        if ! git ls-remote --exit-code --heads "${{ inputs.DEVICE_TREE }}" "${{ inputs.DEVICE_TREE_BRANCH }}"; then
+          echo "::error::Branch '${{ inputs.DEVICE_TREE_BRANCH }}' not found. Pick one from the list above."
+          exit 1
+        fi
+
+    - name: Set-up Manifest
+      if: (inputs.MANIFEST_BRANCH == '11.0' || inputs.MANIFEST_BRANCH == '12.1') && inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -uo pipefail
+        LOG="${GITHUB_WORKSPACE}/manifest_sync.log"
+        : > "$LOG"
+        df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
+        mkdir -p "${GITHUB_WORKSPACE}/OrangeFox"
+        cd "${GITHUB_WORKSPACE}/OrangeFox"
+        git config --global user.name "${{ github.actor }}"
+        git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+        for clone_try in 1 2 3; do
+          if git clone --depth 1 --branch master https://gitlab.com/OrangeFox/sync.git; then
+            break
+          fi
+          rm -rf sync
+          if [ "$clone_try" -eq 3 ]; then
+            echo "::error::Unable to clone OrangeFox sync scripts after 3 attempts"
+            exit 1
+          fi
+          sleep $((clone_try * 10))
+        done
+        cd sync
+        sync_rc=1
+        for attempt in 1 2; do
+          echo "=== OrangeFox manifest sync attempt $attempt/2 ===" | tee -a "$LOG"
+          timeout --foreground --signal=TERM --kill-after=60 18m \
+            ./orangefox_sync.sh --branch "${{ inputs.MANIFEST_BRANCH }}" --path "${FOX_DIR}" 2>&1 | tee -a "$LOG"
+          sync_rc=${PIPESTATUS[0]}
+          if [ "$sync_rc" -eq 0 ]; then
+            break
+          fi
+          echo "Manifest sync attempt $attempt failed (exit $sync_rc); disk status:" | tee -a "$LOG"
+          df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
+          tail -n 60 "$LOG"
+          if [ "$attempt" -lt 2 ]; then sleep 10; fi
+        done
+        if [ "$sync_rc" -ne 0 ]; then
+          echo "::error::OrangeFox manifest sync failed after retry (exit $sync_rc)"
+          tail -n 30 "$LOG" | while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error title=Manifest sync diagnostic::$line"
+          done
+          exit "$sync_rc"
+        fi
+        echo "Manifest sync completed; disk after sync:" | tee -a "$LOG"
+        df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
+
+    - name: Clone Device Tree
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        cd "${FOX_DIR}"
+        git clone "${{ inputs.DEVICE_TREE }}" -b "${{ inputs.DEVICE_TREE_BRANCH }}" "./${{ inputs.DEVICE_PATH }}"
+        cd "${{ inputs.DEVICE_PATH }}"
+        echo "COMMIT_ID=$(git rev-parse HEAD)" >> $GITHUB_ENV
+        git log -1 --oneline
+
+    # ------------------------------------------------------------------
+    # full mode        -> freshly built kernel wins (KERNEL_ZIP ignored)
+    # recovery-only    -> old behaviour: KERNEL_ZIP / OVERRIDE_DIR
+    # ------------------------------------------------------------------
+    - name: Inject kernel (fresh or KERNEL_ZIP) / override files
+      if: inputs.BUILD_MODE == 'full' || (inputs.BUILD_MODE == 'recovery-only' && (inputs.KERNEL_ZIP != '' || inputs.OVERRIDE_DIR != ''))
+      env:
+        KZIP: ${{ inputs.KERNEL_ZIP }}
+        KVAR: ${{ inputs.KERNEL_VARIANT }}
+        ODIR: ${{ inputs.OVERRIDE_DIR }}
+      run: |
+        set -e
+        TREE="${FOX_DIR}/${{ inputs.DEVICE_PATH }}"
+        PRE="$TREE/prebuilt"
+        echo "== tree prebuilt before =="; find "$PRE" -maxdepth 2 -type f -exec sha256sum {} \; | cut -c1-16,65- || true
+
+        case "$KVAR" in
+          default) TARGETS="$PRE" ;;
+          fbev2)   TARGETS="$PRE/fbev2" ;;
+          *)       TARGETS="$PRE $PRE/fbev2" ;;
+        esac
+
+        FRESH="${GITHUB_WORKSPACE}/kernel_out/Image.gz-dtb"
+        if [ -f "$FRESH" ]; then
+          echo "== fresh kernel built this run =="
+          if [ -n "$KZIP" ]; then
+            echo "::warning::KERNEL_ZIP is set but a fresh kernel exists -> KERNEL_ZIP IGNORED"
+          fi
+          if [ "$KVAR" = "both" ]; then
+            echo "::warning::KERNEL_VARIANT=both: default and fbev2 will both get the SAME fresh kernel (Yuki copy is overwritten)"
+          fi
+          # fresh kernel is Imperial-X based -> pair it with the matching dtbo/dtbs
+          SRC_DTBO="$PRE/fbev2/dtbo.img"
+          SRC_DTBS="$PRE/fbev2/dtbs"
+          for D in $TARGETS; do
+            if [ ! -d "$D" ]; then echo "::warning::$D not found, skipping"; continue; fi
+            cp -fv "$FRESH" "$D/Image.gz-dtb"
+            if [ -f "$SRC_DTBO" ] && ! cmp -s "$SRC_DTBO" "$D/dtbo.img"; then
+              cp -fv "$SRC_DTBO" "$D/dtbo.img"
+            fi
+            if [ -d "$SRC_DTBS" ] && [ "$D/dtbs" -ef "$SRC_DTBS" ] 2>/dev/null; then
+              :
+            elif [ -d "$SRC_DTBS" ]; then
+              rm -rf "$D/dtbs" && cp -r "$SRC_DTBS" "$D/dtbs"
+              echo "dtbs synced from fbev2 into $D"
+            fi
+          done
+        elif [ -n "$KZIP" ]; then
+          case "$KZIP" in
+            https://github.com/Nihal-live/Erabous_Kernel/releases/download/*)
+              SRC="${RUNNER_TEMP}/external-kernel.zip"
+              echo "Downloading public Erabous kernel asset from $KZIP"
+              curl -fL --retry 5 --retry-delay 3 --connect-timeout 20 -o "$SRC" "$KZIP"
+              ;;
+            https://*)
+              echo "::error::Only public Erabous_Kernel release-asset URLs are accepted for remote KERNEL_ZIP"
+              exit 1
+              ;;
+            *)
+              SRC="${GITHUB_WORKSPACE}/$KZIP"
+              [ -d "$SRC" ] && SRC=$(ls -t "$SRC"/*.zip | head -1)
+              ;;
+          esac
+          [ -s "$SRC" ] || { echo "::error::kernel zip not found or empty: $KZIP"; exit 1; }
+          unzip -tq "$SRC" || { echo "::error::kernel zip failed archive validation"; exit 1; }
+          echo "Using kernel zip: $SRC"
+          rm -rf /tmp/kz && mkdir /tmp/kz && unzip -q "$SRC" -d /tmp/kz
+          echo "== zip contents =="; find /tmp/kz -maxdepth 3 | head -60
+
+          K=$(find /tmp/kz -name Image.gz-dtb | head -1)
+          if [ -z "$K" ]; then
+            DTB=$(find /tmp/kz -maxdepth 3 -type f -name dtb | head -1)
+            GZ=$(find /tmp/kz -maxdepth 3 -type f -name Image.gz | head -1)
+            RAW=$(find /tmp/kz -maxdepth 3 -type f -name Image | head -1)
+            if [ -n "$DTB" ] && [ -n "$GZ" ]; then cat "$GZ" "$DTB" > /tmp/Image.gz-dtb
+            elif [ -n "$DTB" ] && [ -n "$RAW" ]; then gzip -9 -c "$RAW" > /tmp/Image.gz && cat /tmp/Image.gz "$DTB" > /tmp/Image.gz-dtb
+            else echo "::error::No Image.gz-dtb (or Image/Image.gz + dtb) found in zip"; exit 1; fi
+            K=/tmp/Image.gz-dtb
+          fi
+          O=$(find /tmp/kz -name dtbo.img | head -1)
+          DD=$(find /tmp/kz -type d -name dtbs | head -1)
+
+          for D in $TARGETS; do
+            if [ ! -d "$D" ]; then echo "::warning::$D not found, skipping"; continue; fi
+            cp -fv "$K" "$D/Image.gz-dtb"
+            [ -n "$O" ]  && cp -fv "$O" "$D/dtbo.img"
+            [ -n "$DD" ] && { rm -rf "$D/dtbs"; cp -r "$DD" "$D/dtbs"; echo "dtbs replaced in $D"; }
+            [ -z "$DD" ] && echo "::warning::zip has no dtbs folder, keeping old dtbs in $D (may not match new kernel)"
+          done
+        fi
+
+        if [ -n "$ODIR" ]; then
+          [ -d "${GITHUB_WORKSPACE}/$ODIR" ] || { echo "::error::override dir not found: $ODIR"; exit 1; }
+          cp -av "${GITHUB_WORKSPACE}/$ODIR"/. "$TREE"/
+        fi
+        echo "== tree prebuilt after =="; find "$PRE" -maxdepth 2 -type f -exec sha256sum {} \; | cut -c1-16,65-
+
+    - name: Backport keyboard hardware-control fix (fd98f33a)
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -x
+        cd "${FOX_DIR}/bootable/recovery"
+        F=gui/pages.cpp
+        git log -1 --oneline
+        git status --short | head
+
+        if grep -q "NotifyTouch(TOUCH_START, centerX, centerY)" "$F"; then
+          echo "Fix already present in this tree, nothing to do."
+        else
+          git remote add fix "${FIX_REMOTE}" 2>/dev/null || true
+          set +e
+          git fetch --no-tags fix "${FIX_SHA}" && git cherry-pick -x "${FIX_SHA}"
+          RC=$?
+          set -e
+          if [ $RC -eq 0 ]; then
+            echo "cherry-pick OK"
+          else
+            echo "cherry-pick failed (rc=$RC), applying manual text patch"
+            git cherry-pick --abort 2>/dev/null || true
+            git checkout -- . 2>/dev/null || true
+            python3 - <<'PY_EOF'
+        import re, sys
+        p = 'gui/pages.cpp'
+        s = open(p).read()
+        fn = re.search(r'void\s+Page::SelectFocusedElement\s*\(\s*bool\s+longPressed\s*\)\s*\{', s)
+        if not fn:
+            sys.exit("SelectFocusedElement not found in gui/pages.cpp")
+        tail = s[fn.end():]
+        m = re.search(r'\n([ \t]*)if\s*\(\s*longPressed\s*\)', tail)
+        if not m:
+            sys.exit("anchor 'if (longPressed)' not found in SelectFocusedElement")
+        ind = m.group(1)
+        block = (
+            "\n" + ind + "GUIKeyboard* keyboard = dynamic_cast<GUIKeyboard*>(focusedElement);\n"
+            + ind + "if (keyboard) {\n"
+            + ind + "\tfocusedElement->NotifyTouch(TOUCH_START, centerX, centerY);\n"
+            + ind + "\tif (longPressed)\n"
+            + ind + "\t\tfocusedElement->NotifyTouch(TOUCH_HOLD, centerX, centerY);\n"
+            + ind + "\telse\n"
+            + ind + "\t\tfocusedElement->NotifyTouch(TOUCH_RELEASE, centerX, centerY);\n"
+            + ind + "\treturn;\n"
+            + ind + "}\n"
+        )
+        pos = fn.end() + m.start()
+        s = s[:pos] + block + s[pos:]
+        open(p, 'w').write(s)
+        print("manual patch applied")
+        PY_EOF
+          fi
+        fi
+
+        echo "===== verification ====="
+        if ! grep -q "NotifyTouch(TOUCH_START, centerX, centerY)" "$F"; then
+          echo "::error::Keyboard fix NOT present after patch step, aborting before the long build"
+          exit 1
+        fi
+        grep -n "NotifyTouch(TOUCH_START" "$F"
+        sed -n '/Page::SelectFocusedElement/,/^}/p' "$F" | head -80
+        git --no-pager diff --stat || true
+
+    - name: Show kernel variant logic
+      if: inputs.BUILD_MODE != 'kernel-only'
+      continue-on-error: true
+      run: |
+        cd "${FOX_DIR}/${{ inputs.DEVICE_PATH }}"
+        sed -n '55,125p' BoardConfig.mk
+        grep -rIn -i "fbev2" --include=*.mk --include=*.sh --include=*.md . | head
+
+    - name: Restore ccache
+      if: inputs.BUILD_MODE != 'kernel-only'
+      uses: actions/cache/restore@v4
+      with:
+        path: /home/runner/.ccache
+        key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+        restore-keys: |
+          ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-
+
+    - name: Setup ccache
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        sudo apt-get install -y ccache
+        mkdir -p "$CCACHE_DIR"
+        # Keep the restored cache from consuming scarce Android build space.
+        ccache --set-config=max_size=1G
+        ccache --set-config=compression=true
+        ccache --set-config=sloppiness=include_file_mtime,time_macros
+        ccache -c
+        ccache -z
+
+    - name: Diagnostics (product names, kernel, hardware-control flag)
+      if: inputs.BUILD_MODE != 'kernel-only'
+      continue-on-error: true
+      run: |
+        cd "${FOX_DIR}"
+        echo "===== product makefiles ====="
+        ls -la ${{ inputs.DEVICE_PATH }}
+        grep -rn -E "PRODUCT_NAME|PRODUCT_DEVICE" ${{ inputs.DEVICE_PATH }}/*.mk | head -20
+        cat ${{ inputs.DEVICE_PATH }}/AndroidProducts.mk 2>/dev/null
+        echo "===== kernel config ====="
+        grep -rn -E "PREBUILT_KERNEL|KERNEL_SOURCE|TARGET_KERNEL_CONFIG|BOARD_KERNEL_IMAGE_NAME|BOARD_INCLUDE_DTB|BOARD_PREBUILT_DTB" ${{ inputs.DEVICE_PATH }} | head -20
+        ls -la ${{ inputs.DEVICE_PATH }}/prebuilt 2>/dev/null
+        echo "===== hardware control flags in tree ====="
+        grep -rIn -i "HARDWARE_CONTROL" vendor/recovery bootable/recovery ${{ inputs.DEVICE_PATH }} 2>/dev/null | head -20 || true
+
+    - name: Recovery disk headroom
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -Eeuo pipefail
+        df -h /
+        free -h
+        du -sh "${FOX_DIR}" "$CCACHE_DIR" 2>/dev/null || true
+        available_gib=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
+        echo "Available workspace disk: ${available_gib} GiB"
+        # ccache is expendable if workspace headroom is tight: remove its
+        # restored contents below 8 GiB, then report the resulting free space.
+        if [ -z "$available_gib" ] || [ "$available_gib" -lt 8 ]; then
+          echo "::warning::Low disk headroom before Soong; clearing ccache to reclaim build space."
+          ccache -C || true
+          df -h /
+          available_gib=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
+          echo "Available workspace disk after ccache clear: ${available_gib} GiB"
+          sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -40 || true
+        fi
+
+    - name: Building OrangeFox
+      id: orangefox
+      if: inputs.BUILD_MODE != 'kernel-only'
+      # Defer failing the job until after diagnostics and log artifacts run.
+      continue-on-error: true
+      run: |
+        cd "${FOX_DIR}"
+        set +e
+        source build/envsetup.sh
+        export ALLOW_MISSING_DEPENDENCIES=true
+        N="${{ inputs.DEVICE_NAME }}"
+
+        # Record live disk and memory headroom while Soong/Ninja runs, so an
+        # eventual no-space or runner-loss event has recent resource evidence.
+        (
+          while true; do
+            sleep 120
+            {
+              echo "=== live runner resources $(date -Is) ==="
+              df -h "${GITHUB_WORKSPACE}"
+              free -h
+            } | tee -a "${GITHUB_WORKSPACE}/build.log" || true
+          done
+        ) &
+        DISK_MONITOR_PID=$!
+        trap 'kill "$DISK_MONITOR_PID" 2>/dev/null || true; wait "$DISK_MONITOR_PID" 2>/dev/null || true' EXIT
+
+        # Some runners hit a transient "Read-only file system" error from
+        # ccache mid-build (its tmp dir write fails even though df showed
+        # plenty of free space at job start -- a runner-VM disk hiccup, not
+        # anything our patches/tree did). That kills ninja outright even
+        # though the real fix -- just not using ccache -- is harmless for a
+        # recovery-only build this small. Retry once with ccache off if we
+        # see that exact signature; any other failure is reported as-is.
+        attempt=1
+        max_attempts=2
+        use_ccache=1
+        while [ "$attempt" -le "$max_attempts" ]; do
+          if [ "$use_ccache" = "1" ]; then
+            export USE_CCACHE=1
+            export CCACHE_EXEC=$(which ccache)
+            export CCACHE_DIR=$HOME/.ccache
+            echo "== build attempt $attempt (ccache on) =="
+          else
+            export USE_CCACHE=0
+            unset CCACHE_EXEC CCACHE_DIR
+            echo "== build attempt $attempt (ccache off) =="
+          fi
+
+          echo "=== attempt $attempt started $(date -Is); host=$(hostname); jobs=$(nproc) ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
+          (
+            set -e
+            set -o pipefail
+            lunch twrp_${N}-eng || lunch fox_${N}-eng
+            mka adbd ${BUILD_TARGET}image
+          ) 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
+          RC=${PIPESTATUS[0]}
+          echo "=== attempt $attempt finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
+
+          if [ "$RC" -eq 0 ]; then
+            echo "build succeeded on attempt $attempt"
+            break
+          fi
+          if [ "$attempt" -eq "$max_attempts" ]; then
+            echo "::error::build failed after $max_attempts attempt(s)"
+            exit "$RC"
+          fi
+          if grep -qE "ccache: error|Read-only file system" "${GITHUB_WORKSPACE}/build.log"; then
+            echo "::warning::ccache/filesystem hiccup detected mid-build, retrying once without ccache"
+            use_ccache=0
+          else
+            echo "::error::build failed for a reason unrelated to ccache, not retrying"
+            exit "$RC"
+          fi
+          attempt=$((attempt+1))
+        done
+
+    - name: Recovery build failure diagnostics
+      if: steps.orangefox.outcome == 'failure' && inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        echo '=== Recovery failure diagnostics ==='
+        date -Is
+        df -h
+        free -h
+        OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
+        echo "FOX_DIR=${FOX_DIR}"
+        echo "OUT=${OUT}"
+        if [ -f "${GITHUB_WORKSPACE}/build.log" ]; then
+          echo '=== likely errors from build.log ==='
+          grep -niE 'fatal error:|error:|FAILED:|ninja:|Killed|No space left|Read-only file system|undefined reference|Error [0-9]+' "${GITHUB_WORKSPACE}/build.log" | tail -n 100 || true
+          echo '=== final 160 lines of build.log ==='
+          tail -n 160 "${GITHUB_WORKSPACE}/build.log" || true
+        else
+          echo 'build.log was not created'
+        fi
+        echo '=== recent Soong/Ninja logs ==='
+        find "${FOX_DIR}/out" -type f \( -name 'soong.log' -o -name 'verbose.log' -o -name 'build.ninja' -o -name '*.log' \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 25 || true
+        find "${FOX_DIR}/out" -type f \( -name 'soong.log' -o -name 'verbose.log' \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 5 | cut -d' ' -f2- | while IFS= read -r f; do
+          [ -f "$f" ] || continue
+          echo "=== tail: $f ==="
+          tail -n 100 "$f" || true
+        done
+
+    - name: Ensure ccache dir exists
+      # Same belt-and-suspenders as the kernel side: whatever happened
+      # during the build, make sure the path is there before the save
+      # action looks for it, so a mid-build hiccup can't turn into a
+      # "Path Validation Error... no cache is being saved" every run.
+      if: always() && inputs.BUILD_MODE != 'kernel-only'
+      run: mkdir -p "$CCACHE_DIR"
+
+    - name: Save ccache
+      if: always() && inputs.BUILD_MODE != 'kernel-only'
+      uses: actions/cache/save@v4
+      with:
+        path: /home/runner/.ccache
+        key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+
+    - name: ccache stats
+      if: always() && inputs.BUILD_MODE != 'kernel-only'
+      run: ccache -s
+
+    - name: List outputs
+      if: always() && inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
+        if [ -d "$OUT" ]; then
+          ls -la "$OUT" 2>/dev/null | head -80 || true
+          find "$OUT" -maxdepth 1 \( -name '*.img' -o -name '*.zip' \) -exec ls -la {} \; 2>/dev/null || true
+        else
+          echo "No product output directory was created ($OUT)"
+        fi
+
+    - name: Collect artifacts
+      if: always()
+      run: |
+        {
+          echo "## OrangeFox build summary"
+          echo "- **Mode:** ${{ inputs.BUILD_MODE }}"
+          echo "- **Device:** ${{ inputs.DEVICE_NAME }} (${{ inputs.DEVICE_PATH }})"
+          echo "- **Manifest branch:** ${{ inputs.MANIFEST_BRANCH }}"
+          echo "- **Kernel variant target:** ${{ inputs.KERNEL_VARIANT }}"
+          echo "- **Result:** ${{ job.status }}"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
+        mkdir -p "${GITHUB_WORKSPACE}/artifacts"
+        # kernel (any mode that built one)
+        cp -v "${GITHUB_WORKSPACE}"/kernel-Image.gz-dtb-*.zip "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/kernel_out/Image.gz-dtb" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/kernel_build.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        # recovery
+        cp -v "$OUT"/OrangeFox*.img "$OUT"/OrangeFox*.zip "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "$OUT"/recovery.img "$OUT"/boot.img "$OUT"/vendor_boot.img "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/build.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/build_environment.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        cp -v "${GITHUB_WORKSPACE}/manifest_sync.log" "${GITHUB_WORKSPACE}/artifacts/" 2>/dev/null || true
+        (cd "${FOX_DIR}/bootable/recovery" && git --no-pager diff HEAD~1 -- gui/pages.cpp > "${GITHUB_WORKSPACE}/artifacts/pages.cpp.patch" 2>/dev/null) || true
+        ls -la "${GITHUB_WORKSPACE}/artifacts"
+
+    - name: Upload artifacts
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: orangefox-${{ inputs.DEVICE_NAME }}-${{ github.run_id }}
+        path: artifacts/
+        if-no-files-found: warn
+
+    - name: Fail job after preserving recovery diagnostics
+      if: steps.orangefox.outcome == 'failure'
+      run: |
+        echo "::error::OrangeFox build failed; see the uploaded recovery build logs/artifacts and diagnostics above."
+        exit 1
+
+    - name: Set Release Properties
+      if: success() && inputs.RELEASE && inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        echo "BUILD_DATE=$(TZ=Asia/Dhaka date +%Y%m%d)" >> $GITHUB_ENV
+        DEVICE_TREE_URL="${{ inputs.DEVICE_TREE }}"
+        DEVICE_TREE_URL="${DEVICE_TREE_URL%.git}"
+        echo "DEVICE_TREE_URL=${DEVICE_TREE_URL}" >> $GITHUB_ENV
+
+    - name: Upload to Release
+      if: success() && inputs.RELEASE && inputs.BUILD_MODE != 'kernel-only'
+      uses: softprops/action-gh-release@v2
+      with:
+        files: |
+          OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/out/target/product/${{ inputs.DEVICE_NAME }}/OrangeFox*.img
+          OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/out/target/product/${{ inputs.DEVICE_NAME }}/OrangeFox*.zip
+        name: OrangeFox Recovery for ${{ inputs.DEVICE_NAME }} // ${{ env.BUILD_DATE }}
+        tag_name: ${{ github.run_id }}
+        body: |
+          ## OrangeFox Recovery Build - Unofficial
+          Build: fox_${{ inputs.MANIFEST_BRANCH }}
+          Device: [Device Tree/Branch](${{ env.DEVICE_TREE_URL }}/tree/${{ inputs.DEVICE_TREE_BRANCH }})
+          Commit: Most recent [commit](${{ env.DEVICE_TREE_URL }}/commit/${{ env.COMMIT_ID }}) during building.
