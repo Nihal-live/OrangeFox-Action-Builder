@@ -133,7 +133,7 @@ permissions:
   contents: write   # softprops/action-gh-release creates the release + tag
 
 concurrency:
-  group: orangefox-miatoll-${{ github.ref }}-${{ github.run_id }}
+  group: orangefox-miatoll-${{ github.ref }}
   cancel-in-progress: true
 
 defaults:
