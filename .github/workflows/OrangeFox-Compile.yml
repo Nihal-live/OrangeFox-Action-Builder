@@ -1182,6 +1182,31 @@ jobs:
       continue-on-error: true
       run: CCACHE_DIR="${RECOVERY_CCACHE_DIR}" ccache -s
 
+    - name: 🩺 Diagnose recovery ccache before export
+      if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_USE_CCACHE == '1'
+      continue-on-error: true
+      run: |
+        set +e
+        echo "Recovery ccache diagnostics (run ${GITHUB_RUN_ID})"
+        echo "CCACHE_DIR=${RECOVERY_CCACHE_DIR}"
+        df -h "${GITHUB_WORKSPACE}"
+        if [ -d "${RECOVERY_CCACHE_DIR}" ]; then
+          du -sh "${RECOVERY_CCACHE_DIR}"
+          find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "ccache file count=" $1}'
+          find "${RECOVERY_CCACHE_DIR}" -type f -printf '%s\n' | awk '{total += $1} END {printf "ccache raw bytes=%d\n", total}'
+          ccache --set-config=cache_dir="${RECOVERY_CCACHE_DIR}" && ccache -s
+        else
+          echo "::error::RECOVERY_USE_CCACHE=1 but cache directory is missing."
+        fi
+        {
+          echo "### Recovery ccache diagnostics"
+          echo "- Enabled: \`${RECOVERY_USE_CCACHE:-0}\`"
+          echo "- Directory: \`${RECOVERY_CCACHE_DIR}\`"
+          du -sh "${RECOVERY_CCACHE_DIR}" 2>&1 || true
+          find "${RECOVERY_CCACHE_DIR}" -type f 2>/dev/null | wc -l | awk '{print "- Files: " $1}'
+          ccache --set-config=cache_dir="${RECOVERY_CCACHE_DIR}" && ccache -s 2>&1 || true
+        } >> "${GITHUB_STEP_SUMMARY}"
+
     - name: 📦 Export recovery ccache for the separate cache job
       id: upload_recovery_ccache
       if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_USE_CCACHE == '1'
@@ -1275,8 +1300,48 @@ jobs:
         name: recovery-ccache-${{ github.run_id }}
         path: ${{ env.RECOVERY_CCACHE_DIR }}
 
+    - name: 🔎 Verify downloaded recovery ccache artifact
+      run: |
+        set -Eeuo pipefail
+        echo "Downloaded cache artifact for run ${GITHUB_RUN_ID}"
+        test -d "${RECOVERY_CCACHE_DIR}"
+        du -sh "${RECOVERY_CCACHE_DIR}"
+        find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "downloaded file count=" $1}'
+        find "${RECOVERY_CCACHE_DIR}" -type f -printf '%s\n' | awk '{total += $1} END {printf "downloaded raw bytes=%d\n", total}'
+        df -h "${GITHUB_WORKSPACE}"
+        {
+          echo "### Recovery ccache save-job input"
+          echo "- Run: \`${GITHUB_RUN_ID}\`"
+          echo "- Cache key: \`recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}\`"
+          du -sh "${RECOVERY_CCACHE_DIR}"
+          find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "- Files: " $1}'
+        } >> "${GITHUB_STEP_SUMMARY}"
+
     - name: 💾 Save recovery ccache to Actions cache
+      id: save_recovery_ccache
       uses: actions/cache/save@v4
       with:
         path: ${{ env.RECOVERY_CCACHE_DIR }}
         key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+
+    - name: 🩺 Diagnose recovery cache save failure
+      if: failure()
+      continue-on-error: true
+      run: |
+        echo "::error::Recovery ccache save job failed for key recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}."
+        echo "Artifact directory: ${RECOVERY_CCACHE_DIR}"
+        if [ -d "${RECOVERY_CCACHE_DIR}" ]; then
+          du -sh "${RECOVERY_CCACHE_DIR}" || true
+          find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "available files=" $1}'
+          find "${RECOVERY_CCACHE_DIR}" -maxdepth 3 -type f | head -40
+        else
+          echo "::error::The recovery ccache artifact was not downloaded to the expected path."
+        fi
+        df -h "${GITHUB_WORKSPACE}" || true
+        {
+          echo "### ❌ Recovery ccache save failure diagnosis"
+          echo "- Cache key: \`recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}\`"
+          echo "- Artifact directory exists: $([ -d "${RECOVERY_CCACHE_DIR}" ] && echo yes || echo no)"
+          du -sh "${RECOVERY_CCACHE_DIR}" 2>&1 || true
+          find "${RECOVERY_CCACHE_DIR}" -type f 2>/dev/null | wc -l | awk '{print "- Files present: " $1}'
+        } >> "${GITHUB_STEP_SUMMARY}"
