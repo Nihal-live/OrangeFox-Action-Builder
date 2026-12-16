@@ -16,7 +16,7 @@ This repository uses Nihal-live's OrangeFox Builder and Yuki FT8756 touchscreen 
 - Recovery ccache is restored/saved between runs with a 1 GiB cap, but skipped when post-sync free space is below 12 GiB. A recognized cache-filesystem error retries compilation without ccache while preserving the cache directory.
 - Cache persistence bridges runner jobs with a one-day workflow artifact, then saves to the repository Actions cache. If artifact export fails, it direct-saves to Actions cache; if cache saving also fails, it keeps a GitHub Release asset as the last-resort repository backup. A later build automatically restores that Release backup on an Actions-cache miss. The backup is replaced per device/manifest to avoid Git history growth.
 - If the artifact has expired or cannot be downloaded, dispatch `OrangeFox-Compile.yml` with `CACHE_RETRY_RUN_ID` set to the original build run ID. This runs only cache recovery/save jobs, without rebuilding kernel or recovery.
-- Manifest sync logs disk and inode usage, treats ENOSPC as a clear terminal error, and does not retry a partial checkout.
+- Manifest sync is depth-1, removes only known unrelated reference/web/NAS projects, and keeps the required Android clang/fox-rust projects. It uses the roomier separate `/mnt` mount when available, preflights source-disk headroom, and treats ENOSPC as a terminal error instead of retrying a partial checkout.
 
 ## Touchscreen port
 
