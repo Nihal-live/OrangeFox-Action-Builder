@@ -12,7 +12,7 @@ This repository uses Nihal-live's OrangeFox Builder and Yuki FT8756 touchscreen 
 ## Resource safeguards
 
 - Recovery sync runs without disk-backed swap so source checkout gets the runner's free disk.
-- `.repo` metadata is removed after sync; swap is then sized from remaining free space, up to 15 GiB, while reserving 8 GiB for build output.
+- `.repo` metadata is removed after sync; swap is then sized from remaining free space, up to 8 GiB, reserving 9 GiB for build output and leaving the rest available for ccache.
 - Recovery ccache is restored and saved between runs. Its maximum size is calculated from the free space after sync/cache restore, reserving the planned swap and 9 GiB for build outputs; if the remaining safe cache budget is under 1 GiB, ccache is skipped. A recognized cache-filesystem error retries compilation without ccache while preserving the cache directory.
 - The R12.1 test build removes only fs_mgr's `--debug-cache` tracing argument from both F2FS fsck paths; automatic check/repair (`-a`/`-f`) and its 10,000-entry cache stay enabled.
 - Cache persistence bridges runner jobs with a one-day workflow artifact, then saves to the repository Actions cache. If artifact export fails, it direct-saves to Actions cache; if cache saving also fails, it keeps a GitHub Release asset as the last-resort repository backup. A later build automatically restores that Release backup on an Actions-cache miss. The backup is replaced per device/manifest to avoid Git history growth.

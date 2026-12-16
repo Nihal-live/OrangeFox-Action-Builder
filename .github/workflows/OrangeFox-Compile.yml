@@ -983,7 +983,8 @@ jobs:
         CACHE_FS="$(df --output=source "${RECOVERY_CCACHE_DIR}" | tail -n1 | xargs)"
         FREE_GB="${FREE_GB:-0}"
         FREE_CACHE_GB="${FREE_CACHE_GB:-0}"
-        REQUESTED_GB=15
+        # Reserve 8 GiB for swap, leaving more post-sync disk for persistent ccache.
+        REQUESTED_GB=8
         BUILD_RESERVE_GB=9
         SWAP_GB=$((FREE_GB - BUILD_RESERVE_GB))
         [ "${SWAP_GB}" -ge 0 ] || SWAP_GB=0
