@@ -137,7 +137,7 @@ env:
   NEUTRON_DIR: /home/runner/neutron-clang
   KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
   # Source port applied on the Imperial-X base before its build.
-  TOUCHSCREEN_PORT_INSTALLER: ports/yuki-touchscreen/install.sh
+  TOUCHSCREEN_PORT_INSTALLER: orangefox-builder-support/ports/yuki-touchscreen/install.sh
   # No extra ad-hoc patches: driver provenance and port are tracked under ports/.
   PATCH_DIR: ''
   # Was an input before; change to boot / vendorboot if needed
@@ -155,11 +155,21 @@ jobs:
     # Neutron Clang 24 requires GLIBC 2.38; Ubuntu 22.04 ships older GLIBC.
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     permissions:
       contents: read
     steps:
     - name: 📥 Checkout
       uses: actions/checkout@v4
+
+    - name: 📥 Fetch Yuki FT8756 kernel port helper
+      run: |
+        set -Eeuo pipefail
+        git clone --depth=1 --branch main \\
+          https://github.com/Nihal-live/OrangeFox-Action-Builder.git \\
+          "${RUNNER_TEMP}/orangefox-builder-support"
+        test -x "${RUNNER_TEMP}/${TOUCHSCREEN_PORT_INSTALLER}"
 
     - name: 🧹 Fast clean-up (parallel)
       run: |
@@ -303,13 +313,18 @@ jobs:
         export PATH="$CCACHE_BIN_DIR:$PATH"
         ccache -z
 
-        git clone --depth 1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" "${GITHUB_WORKSPACE}/kernel_src"
+        if [[ "${KERNEL_REPO%.git}" == "https://github.com/${GITHUB_REPOSITORY}" ]]; then
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" "${GITHUB_WORKSPACE}/kernel_src"
+        else
+          git clone --depth 1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" "${GITHUB_WORKSPACE}/kernel_src"
+        fi
         cd "${GITHUB_WORKSPACE}/kernel_src"
         git log -1 --oneline
 
         # Overlay the complete pinned Yuki FT8756 driver and only its required
         # LCT helper services onto Imperial-X. Keep the rest of Imperial-X.
-        bash "${GITHUB_WORKSPACE}/${TOUCHSCREEN_PORT_INSTALLER}" "$PWD"
+        bash "${RUNNER_TEMP}/${TOUCHSCREEN_PORT_INSTALLER}" "$PWD"
 
         # ---- apply optional patches ----
         if [ -n "$PATCH_DIR" ]; then
@@ -880,33 +895,12 @@ jobs:
         df -hT "${FOX_DIR}" | tee -a "${LOG}"
         fi
 
-    - name: 🩹 Keep F2FS fsck; remove debug-cache tracing
+    - name: 🎨 Apply rounded modern recovery icons
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
-        SRC="${FOX_DIR}/system/core/fs_mgr/fs_mgr.cpp"
-        [ -f "${SRC}" ] || { echo "::error::fs_mgr source not found: ${SRC}"; exit 1; }
-        python3 - "${SRC}" <<'PY'
-        from pathlib import Path
-        import sys
-
-        path = Path(sys.argv[1])
-        source = path.read_text()
-        flag = ', "--debug-cache"'
-        count = source.count(flag)
-        if count != 2:
-            raise SystemExit(f"Expected exactly two F2FS fsck debug-cache arguments, found {count}; refusing to patch")
-        patched = source.replace(flag, "")
-        if '"-a", "-c", "10000"' not in patched or '"-f", "-c", "10000"' not in patched:
-            raise SystemExit("F2FS fsck check/repair arguments changed unexpectedly; refusing to patch")
-        path.write_text(patched)
-        print("Removed only --debug-cache from both F2FS fsck invocations; -a/-f checks and -c 10000 remain enabled.")
-        PY
-        if grep -n -- '--debug-cache' "${SRC}"; then
-          echo "::error::debug-cache flag remains in fs_mgr source after patch"
-          exit 1
-        fi
-        grep -n -A2 -B1 'f2fs_fsck_argv\|F2FS_FSCK_BIN' "${SRC}" | head -30
+        bash "${GITHUB_WORKSPACE}/scripts/round-recovery-icons.sh" \
+          "${FOX_DIR}/bootable/recovery/gui/theme"
 
     - name: 🧹 Reclaim manifest metadata before restoring recovery cache
       if: inputs.BUILD_MODE != 'kernel-only'
@@ -1283,12 +1277,13 @@ jobs:
             unset CCACHE_DIR CCACHE_TEMPDIR CCACHE_EXEC
             echo "== recovery build attempt ${attempt} (ccache off) =="
           fi
-          echo "=== build started $(date -Is); host=$(hostname); jobs=2; FOX_BUILD_TYPE=${FOX_BUILD_TYPE} ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
+          BUILD_JOBS=$(nproc)
+          echo "=== build started $(date -Is); host=$(hostname); jobs=${BUILD_JOBS}; FOX_BUILD_TYPE=${FOX_BUILD_TYPE} ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
           (
             set -e
             set -o pipefail
             lunch twrp_${N}-eng || lunch fox_${N}-eng
-            mka -j2 adbd ${BUILD_TARGET}image
+            mka -j"${BUILD_JOBS}" adbd ${BUILD_TARGET}image
           ) 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
           RC=${PIPESTATUS[0]}
           echo "=== build attempt ${attempt} finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"

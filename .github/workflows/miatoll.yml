@@ -1,0 +1,1692 @@
+# =============================================================================
+#  🦊 miatoll — OrangeFox Recovery + Kernel builder
+#  Redmi Note 9S / 9 Pro / 9 Pro Max / POCO M2 Pro
+#
+#  run_type:
+#    full           build kernel, then recovery with that kernel
+#    recovery-only  build recovery with a freshly compiled kernel, the tree's
+#                   prebuilt kernel, or a kernel artifact from a prior run ID
+#    kernel-only    build just the kernel
+# =============================================================================
+
+name: 🦊 miatoll
+
+run-name: "🦊 miatoll · ${{ inputs.run_type }} · ${{ inputs.kernel_branch }}"
+
+# -----------------------------------------------------------------------------
+# 1 — TRIGGER & INPUTS
+# -----------------------------------------------------------------------------
+on:
+  workflow_dispatch:
+    inputs:
+      run_type:
+        description: "🚦 Build recovery, recovery only, or only the kernel"
+        type: choice
+        required: true
+        default: "full"
+        options:
+          - full
+          - recovery-only
+          - kernel-only
+      kernel_source_mode:
+        description: "🧠 Full/recovery-only: compile source, use tree prebuilt, or reuse a prior run; kernel-only always compiles"
+        type: choice
+        required: true
+        default: "build-source"
+        options:
+          - build-source
+          - device-tree-prebuilt
+          - previous-run
+      kernel_repository_mode:
+        description: "📚 Kernel source repository: separate repository or same repository as device tree"
+        type: choice
+        required: true
+        default: "separate"
+        options:
+          - separate
+          - same-as-device-tree
+      kernel_repo:
+        description: "🧠 Kernel source repository URL (used when repository mode is separate)"
+        type: string
+        required: false
+        default: "https://github.com/Nihal-live/Erabous_Kernel.git"
+      kernel_branch:
+        description: "🌿 Kernel source branch (for a combined repo, e.g. fox_source)"
+        type: string
+        required: false
+        default: "main"
+      kernel_run_id:
+        description: "♻️ Run ID required when kernel source mode is previous-run (full or recovery-only)"
+        type: string
+        required: false
+        default: ""
+      use_all_cores:
+        description: "⚡ Build recovery on ALL CPU cores (faster, higher OOM/hang risk)"
+        type: boolean
+        required: true
+        default: true
+      stall_timeout_min:
+        description: "🐶 Kill compile after this many silent minutes (0 = off)"
+        type: number
+        required: false
+        default: 45
+      device_tree_repo:
+        description: "🌳 Device tree URL"
+        type: string
+        required: true
+        default: "https://github.com/Nihal-live/Ofox_Builder_miatoll.git"
+      device_tree_branch:
+        description: "Device tree branch"
+        type: string
+        required: true
+        default: "dt-fox_16.0"
+      device_codename:
+        description: "Device codename (device/xiaomi/<codename>, out/target/product/<codename>)"
+        type: string
+        required: true
+        default: "miatoll"
+      manifest_branch:
+        description: "OrangeFox manifest branch"
+        type: string
+        required: true
+        default: "fox_16.0"
+      build_target:
+        description: "Make target — recoveryimage = 128 MB A-only recovery partition (recommended)"
+        type: choice
+        required: true
+        default: "recoveryimage"
+        options:
+          - recoveryimage
+          - bootimage
+      lunch_variant:
+        description: "Board release config in the lunch combo (bp2a = Android 16)"
+        type: string
+        required: true
+        default: "bp2a"
+      trim_manifest:
+        description: "Manifest trimming level (aggressive default; see the Manifest profiles section in README.md)"
+        type: choice
+        required: true
+        default: "aggressive"
+        options:
+          - none
+          - reference-only
+          - aggressive
+      strip_repo_metadata:
+        description: "Delete .repo after sync (reclaims ~4-8 GB; not needed by mka)"
+        type: boolean
+        required: true
+        default: true
+      fox_build_type:
+        description: "FOX_BUILD_TYPE — Beta for community/testing, Stable for a maintained release"
+        type: choice
+        required: true
+        default: "Beta"
+        options:
+          - Beta
+          - Unofficial
+          - Stable
+      fox_default_language:
+        description: "TW_DEFAULT_LANGUAGE"
+        type: string
+        required: false
+        default: "en"
+      allow_missing_dependencies:
+        description: "ALLOW_MISSING_DEPENDENCIES"
+        type: boolean
+        required: true
+        default: true
+      clean_build:
+        description: "CLEAN_BUILD — wipe an existing out/ before compiling"
+        type: boolean
+        required: true
+        default: false
+      swap_size_gb:
+        description: "Swap file size in GB (OOM guard)"
+        type: number
+        required: true
+        default: 15
+      make_jobs:
+        description: "🔢 Jobs when all-cores is OFF"
+        type: number
+        required: false
+        default: 2
+      runner_label:
+        description: "Runner image (ubuntu-24.04 recommended; ubuntu-22.04 fallback)"
+        type: string
+        required: false
+        default: "ubuntu-24.04"
+      upload_release:
+        description: "Publish a GitHub Release"
+        type: boolean
+        required: true
+        default: false
+      send_telegram:
+        description: "Send the Telegram status post and the .zip"
+        type: boolean
+        required: true
+        default: false
+
+# -----------------------------------------------------------------------------
+# 2 — PERMISSIONS, CONCURRENCY, GLOBALS
+# -----------------------------------------------------------------------------
+permissions:
+  contents: write   # release + tag
+  actions: read     # download a kernel artifact from an earlier run
+
+concurrency:
+  group: miatoll-${{ github.ref }}-${{ inputs.run_type }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TZ: UTC
+  # Android 16 (soong) aborts with:
+  #   LC_ALL was set to "C", but it must be a UTF-8 locale
+  # so this workflow NEVER exports LC_ALL/LANG=C. "export LC_ALL=C" is an
+  # AOSP 7/8-era host workaround (prebuilt flex crash) and breaks soong here.
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  # Trimmed-manifest bookkeeping lives in one place.
+  TRIM_MANIFEST: ${{ inputs.trim_manifest }}
+
+# =============================================================================
+# 3 — BUILD JOB
+# =============================================================================
+jobs:
+  # Reuse the already-tested kernel build from this project. It overlays the
+  # Yuki FT8756 driver and uploads kernel_out/Image.gz-dtb for the recovery job.
+  kernel:
+    name: 🧠 Build kernel
+    if: inputs.run_type == 'kernel-only' || ((inputs.run_type == 'full' || inputs.run_type == 'recovery-only') && inputs.kernel_source_mode == 'build-source')
+    uses: Nihal-live/OrangeFox-Action-Builder/.github/workflows/OrangeFox-Compile.yml@main
+    # Inherit the caller's contents: write grant: the reusable workflow's
+    # skipped recovery job declares write permission for optional releases.
+    permissions:
+      contents: write
+    with:
+      BUILD_MODE: kernel-only
+      DEVICE_NAME: miatoll
+      KERNEL_REPO: ${{ inputs.kernel_repository_mode == 'same-as-device-tree' && inputs.device_tree_repo || inputs.kernel_repo }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      RELEASE: false
+
+  build:
+    name: 🦊 Build recovery · ${{ inputs.device_codename }} · ${{ inputs.build_target }}
+    needs: kernel
+    if: >-
+      !cancelled() && inputs.run_type != 'kernel-only' &&
+      (needs.kernel.result == 'success' || needs.kernel.result == 'skipped')
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 360
+
+    steps:
+      - name: 🧭 Validate kernel selection
+        env:
+          RUN_TYPE: ${{ inputs.run_type }}
+          KERNEL_MODE: ${{ inputs.kernel_source_mode }}
+          KERNEL_RUN_ID: ${{ inputs.kernel_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "${KERNEL_MODE}" == previous-run && -z "${KERNEL_RUN_ID}" ]]; then
+            echo "::error::kernel_source_mode=previous-run requires kernel_run_id."
+            exit 1
+          fi
+          echo "run_type=${RUN_TYPE}; kernel_source_mode=${KERNEL_MODE}; repository_mode=${{ inputs.kernel_repository_mode }}"
+
+      # =========================================================================
+      # SECTION A — STORAGE RECLAIM, SWAP, TOOLCHAIN
+      # =========================================================================
+      - name: 🧹 1. Free disk space and set up swap
+        id: storage
+        env:
+          SWAP_SIZE_GB: ${{ inputs.swap_size_gb }}
+        run: |
+          set -euo pipefail
+
+          SWAP_SIZE_GB="${SWAP_SIZE_GB:-15}"
+          [[ "${SWAP_SIZE_GB}" =~ ^[0-9]+$ ]] || SWAP_SIZE_GB=15
+          [ "${SWAP_SIZE_GB}" -ge 1 ] || SWAP_SIZE_GB=15
+
+          free_gb() { df -BG --output=avail "$1" 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0; }
+          ROOT_FREE_BEFORE="$(free_gb /)"
+
+          echo "::group::Before — disk usage"
+          df -hT
+          echo "::endgroup::"
+
+          # ---- 1. Quiesce memory/disk watchdogs and the container runtime so
+          #         their data can actually be deleted.
+          sudo systemctl stop systemd-oomd systemd-oomd.socket 2>/dev/null || true
+          sudo systemctl stop docker.socket docker containerd 2>/dev/null || true
+          docker system prune -af --volumes >/dev/null 2>&1 || true
+
+          # ---- 2. Toolchains and SDKs this build never touches.
+          #         Guarded per path: runner images change, the job must not.
+          BLOAT=(
+            /usr/local/lib/android            # Android SDK ~12 GB
+            /opt/hostedtoolcache              # CodeQL/Python/Node/Ruby/Go ~8.5 GB
+            /usr/local/.ghcup                 # Haskell ~5.5 GB
+            /usr/share/dotnet                 # ~2 GB
+            /usr/local/share/dotnet
+            /usr/share/swift                  # ~1-3 GB
+            /usr/local/swift
+            /opt/ghc
+            /usr/local/share/boost
+            /usr/local/share/chromium
+            /usr/local/lib/node_modules
+            /usr/local/share/powershell
+            /usr/local/aws-cli
+            /usr/local/aws-sam-cli
+            /usr/local/google-cloud-sdk
+            /opt/az
+            /usr/share/az_*
+            /opt/microsoft
+            /usr/share/miniconda
+            /usr/local/miniconda
+            /opt/R
+            /usr/lib/R
+            /usr/local/graalvm
+            /usr/lib/jvm                      # AOSP uses prebuilts/jdk
+            /usr/local/julia*
+            /usr/lib/mono
+            /usr/share/mono
+            /opt/google/chrome
+            /opt/microsoft/msedge
+            /usr/local/share/vcpkg
+            /var/lib/docker
+            /var/lib/containerd
+          )
+          shopt -s nullglob
+          for path in "${BLOAT[@]}"; do
+            for hit in ${path}; do
+              if [ -e "${hit}" ]; then
+                sudo rm -rf -- "${hit}" 2>/dev/null || true
+              fi
+            done
+          done
+          shopt -u nullglob
+
+          # ---- 3. Purge heavyweight apt packages shipped in the image.
+          PURGE_CANDIDATES=(
+            firefox firefox-esr google-chrome-stable microsoft-edge-stable
+            powershell azure-cli mono-complete mono-devel r-base r-base-core
+            julia default-jre default-jdk ant gradle php-cli ruby-full
+            dotnet-sdk-6.0 dotnet-sdk-7.0 dotnet-sdk-8.0
+          )
+          PRESENT=()
+          for pkg in "${PURGE_CANDIDATES[@]}"; do
+            if dpkg -s "${pkg}" >/dev/null 2>&1; then PRESENT+=("${pkg}"); fi
+          done
+          if [ "${#PRESENT[@]}" -gt 0 ]; then
+            echo "Purging: ${PRESENT[*]}"
+            sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "${PRESENT[@]}" >/dev/null 2>&1 || true
+          fi
+
+          # ---- 4. Package caches, docs, shared archives: no build value.
+          sudo apt-get autoremove -y -qq >/dev/null 2>&1 || true
+          sudo apt-get clean >/dev/null 2>&1 || true
+          sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb 2>/dev/null || true
+          sudo rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/* 2>/dev/null || true
+          sudo rm -rf /usr/share/locale/* 2>/dev/null || true
+          sudo rm -rf /var/crash/* /tmp/* >/dev/null 2>&1 || true
+          rm -rf "${HOME}/.cache"/* "${HOME}/.npm" "${HOME}/.gradle" 2>/dev/null || true
+
+          # ---- 5. Decide where the (huge) tree and the swap file live, from
+          #         measured free space rather than assumptions.
+          ROOT_FREE="$(free_gb /)"; ROOT_FREE="${ROOT_FREE:-0}"
+          MNT_FREE=0; MNT_SEPARATE=0
+          if [ -d /mnt ] && mountpoint -q /mnt 2>/dev/null; then
+            MNT_FREE="$(free_gb /mnt)"; MNT_FREE="${MNT_FREE:-0}"
+            if [ "$(df --output=source /mnt | tail -n1)" != "$(df --output=source / | tail -n1)" ]; then
+              MNT_SEPARATE=1
+            fi
+          fi
+          echo "Free after cleanup → /: ${ROOT_FREE} GB | /mnt: ${MNT_FREE} GB (separate=${MNT_SEPARATE})"
+          RECLAIMED_GB=$((ROOT_FREE - ROOT_FREE_BEFORE))
+
+          # ---- Layout budget. Measured reality: a trimmed fox_16.0 checkout
+          #      plus out/ for a recoveryimage build is ~60-65 GB. Runner root
+          #      disks vary (72 GB or 145 GB depending on the VM you land on),
+          #      so NOTHING here is hardcoded to one size and nothing aborts on
+          #      a healthy machine: we measure, adapt swap, warn, and continue.
+          #      A preflight that fails on a good setup is worse than no
+          #      preflight - that is exactly how this job died before.
+          TREE_EST_GB=65     # estimate only, used for warnings and swap sizing
+          NEED_SLACK_GB=6    # artefacts, logs, temporary build headroom
+
+          AVAIL_DISK_GB="${ROOT_FREE}"
+          if [ "${MNT_SEPARATE}" = "1" ] && [ "${MNT_FREE}" -gt "${AVAIL_DISK_GB}" ]; then
+            AVAIL_DISK_GB="${MNT_FREE}"
+          fi
+          ROOT_TOTAL_GB="$(df -BG --output=size / 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0)"
+          echo "Disk: / total ${ROOT_TOTAL_GB} GB, free ${ROOT_FREE} GB | /mnt free ${MNT_FREE} GB"
+          echo "Estimated need: ~${TREE_EST_GB} GB tree+out, ${NEED_SLACK_GB} GB slack"
+
+          SRC_BASE="${RUNNER_TEMP}/orangefox"
+          SWAP_FILE="/swapfile"
+          if [ "${MNT_SEPARATE}" = "1" ] && [ "${MNT_FREE}" -ge "$((TREE_EST_GB + NEED_SLACK_GB))" ]; then
+            SRC_BASE="/mnt/orangefox"
+            SWAP_FILE="/mnt/fox_swapfile"
+          fi
+
+          # Swap competes with the tree for the same bytes. Size it from what is
+          # actually left, keep a 4 GB floor (the OOM guard is the whole point),
+          # and say exactly why it was cut.
+          SPARE_FOR_SWAP=$((AVAIL_DISK_GB - TREE_EST_GB - NEED_SLACK_GB))
+          if [ "${SPARE_FOR_SWAP}" -lt "${SWAP_SIZE_GB}" ]; then
+            NEW_SWAP="${SPARE_FOR_SWAP}"
+            [ "${NEW_SWAP}" -ge 4 ] || NEW_SWAP=4
+            echo "::warning::Free space cannot host a ${TREE_EST_GB} GB tree AND ${SWAP_SIZE_GB} GB of swap."
+            echo "::warning::Reducing swap ${SWAP_SIZE_GB} GB -> ${NEW_SWAP} GB."
+            SWAP_SIZE_GB="${NEW_SWAP}"
+          fi
+
+          # Only refuse to continue when the disk is so small the sync cannot
+          # possibly finish. This threshold is deliberately conservative.
+          FLOOR_GB=25
+          if [ "${AVAIL_DISK_GB}" -lt "${FLOOR_GB}" ]; then
+            echo "::error::Only ${AVAIL_DISK_GB} GB free; a fox_16.0 checkout needs far more than ${FLOOR_GB} GB."
+            echo "         Cleanup should reclaim 35-45 GB on ubuntu-24.04. Check 'reclaimed_gb' below."
+            df -hT || true
+            sudo du -xh --max-depth=2 / 2>/dev/null | sort -h | tail -n 15 || true
+            exit 1
+          fi
+          if [ "${AVAIL_DISK_GB}" -lt "$((TREE_EST_GB + NEED_SLACK_GB))" ]; then
+            echo "::warning::${AVAIL_DISK_GB} GB free is under the ~${TREE_EST_GB} GB this tree needs."
+            echo "::warning::Proceeding, but the sync or the build may run out of space."
+          else
+            echo "Headroom OK: ${AVAIL_DISK_GB} GB free for a ~${TREE_EST_GB} GB tree."
+          fi
+          df -hT || true
+
+          sudo mkdir -p "${SRC_BASE}/src" "${SRC_BASE}/out" "${SRC_BASE}/tmp"
+          sudo chown -R "$(id -u):$(id -g)" "${SRC_BASE}"
+
+          # ---- 6. Swap: recreate at the requested size even if the image
+          #         ships a smaller file at the same path.
+          if swapon --show=NAME --raw --noheadings 2>/dev/null | grep -Fxq "${SWAP_FILE}"; then
+            sudo swapoff "${SWAP_FILE}"
+          fi
+          sudo rm -f "${SWAP_FILE}" 2>/dev/null || true
+          echo "Allocating ${SWAP_SIZE_GB} GB swap → ${SWAP_FILE}"
+          if ! sudo fallocate -l "${SWAP_SIZE_GB}G" "${SWAP_FILE}" 2>/dev/null; then
+            sudo dd if=/dev/zero of="${SWAP_FILE}" bs=1M count=$((SWAP_SIZE_GB * 1024)) status=none
+          fi
+          sudo chmod 600 "${SWAP_FILE}"
+          sudo mkswap "${SWAP_FILE}" >/dev/null
+          sudo swapon "${SWAP_FILE}"
+
+          # Compiler-friendly VM tuning: keep page cache, swap only under real
+          # pressure, reclaim dentries/inodes less eagerly.
+          sudo sysctl -w vm.swappiness=10 >/dev/null
+          sudo sysctl -w vm.vfs_cache_pressure=50 >/dev/null
+          sudo sysctl -w vm.dirty_ratio=15 >/dev/null || true
+          sudo sysctl -w vm.dirty_background_ratio=5 >/dev/null || true
+          sudo sysctl -w vm.overcommit_memory=1 >/dev/null || true
+
+          # ---- 7. Verify before spending an hour: swap must really be there.
+          SWAP_TOTAL_KB="$(awk '/^SwapTotal:/{print $2}' /proc/meminfo)"
+          REQUIRED_KB=$((SWAP_SIZE_GB * 1024 * 1024 * 95 / 100))
+          if [ "${SWAP_TOTAL_KB:-0}" -lt "${REQUIRED_KB}" ]; then
+            echo "::error::Swap allocation failed: ${SWAP_TOTAL_KB} kB active, expected >= ${REQUIRED_KB} kB"
+            exit 1
+          fi
+
+          # ---- 8. Export the layout for every later step.
+          ROOT_FREE_AFTER="$(free_gb /)"
+          {
+            echo "SRC_DIR=${SRC_BASE}/src"
+            echo "OUT_DIR=${SRC_BASE}/out"
+            echo "TMP_DIR=${SRC_BASE}/tmp"
+            echo "TMPDIR=${SRC_BASE}/tmp"
+            echo "REPO_BASE=${HOME}/.local/share/repo-launcher"
+          } >> "${GITHUB_ENV}"
+          {
+            echo "src_dir=${SRC_BASE}/src"
+            echo "out_dir=${SRC_BASE}/out"
+            echo "swap_file=${SWAP_FILE}"
+            echo "reclaimed_gb=${RECLAIMED_GB}"
+            echo "free_gb=${ROOT_FREE_AFTER}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "::group::After — storage & memory"
+          df -h
+          echo
+          swapon --show
+          free -h
+          echo "cores: $(nproc --all)"
+          echo "::endgroup::"
+
+      - name: 📦 2. Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+
+          # Hard requirements — a failure here aborts the job.
+          REQUIRED=(
+            aria2 bc bison build-essential cpio curl flex
+            g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick
+            jq lib32z1-dev libc6-dev-i386 libelf-dev libgl1-mesa-dev
+            liblz4-tool libncurses-dev libssl-dev libx11-dev libxml2
+            libxml2-utils lz4 lzop ninja-build pngcrush python-is-python3
+            python3 rsync schedtool squashfs-tools unzip xsltproc zip
+            zlib1g-dev zstd
+          )
+          # Present on 22.04, dropped/renamed on 24.04+: best-effort only.
+          OPTIONAL=(
+            lib32ncurses-dev lib32ncurses5-dev lib32readline-dev
+            libncurses5-dev libsdl1.2-dev lib32stdc++6
+          )
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            "${REQUIRED[@]}"
+
+          for pkg in "${OPTIONAL[@]}"; do
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${pkg}" \
+              >/dev/null 2>&1 || echo "::notice::Optional package '${pkg}' unavailable on this image — skipped."
+          done
+
+          # Google's official repo launcher.
+          # ---- repo launcher.
+          #      Installing only a bare downloaded file makes every `repo` call
+          #      warn "... A new version of repo is available" / "repo is not
+          #      tracking a remote branch": main.py compares the installed
+          #      launcher against the launcher *inside its own checkout*
+          #      (.repo/repo/repo), and a standalone file never matches.
+          #      Check out the tracking `stable` branch used by repo init below.
+          #      A detached tag causes the "not tracking a remote branch" warning;
+          #      `main` is unsigned and falls back noisily.
+          REPO_VERSION="stable"
+          REPO_BASE="${HOME}/.local/share/repo-launcher"
+          rm -rf "${REPO_BASE}"
+          if git clone --depth=1 --single-branch --branch "${REPO_VERSION}" -q \
+               https://github.com/GerritCodeReview/git-repo.git "${REPO_BASE}"; then
+            sudo install -m 0755 "${REPO_BASE}/repo" /usr/local/bin/repo
+            echo "repo launcher base: ${REPO_BASE} ${REPO_VERSION} @ $(git -C "${REPO_BASE}" rev-parse --short HEAD)"
+          else
+            echo "::warning::git-repo clone failed — falling back to the downloaded launcher."
+            sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+            sudo chmod 755 /usr/local/bin/repo
+          fi
+
+          # ---- Locale: soong requires UTF-8. C.UTF-8 ships with glibc on
+          #      Ubuntu, but confirm it and fall back to en_US.UTF-8.
+          sudo locale-gen en_US.UTF-8 >/dev/null 2>&1 || true
+          if ! locale -a 2>/dev/null | grep -qiE '^(c|C)\.utf-?8$'; then
+            if locale -a 2>/dev/null | grep -qiE '^en_US\.utf-?8$'; then
+              echo "LANG=en_US.UTF-8" >> "${GITHUB_ENV}"
+              echo "LC_ALL=en_US.UTF-8" >> "${GITHUB_ENV}"
+            else
+              echo "::warning::No UTF-8 locale available — soong may refuse to start."
+            fi
+          fi
+          echo "locale: LANG=${LANG:-unset} LC_ALL=${LC_ALL:-unset}"
+
+          git config --global user.name  "OrangeFox CI"
+          git config --global user.email "orangefox-ci@users.noreply.github.com"
+          git config --global color.ui false
+          git lfs install --skip-repo --system >/dev/null 2>&1 || true
+
+          # Nothing after this point needs the apt index files.
+          sudo rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+
+      - name: 📥 3a. Download kernel from this run
+        if: (inputs.run_type == 'full' || inputs.run_type == 'recovery-only') && inputs.kernel_source_mode == 'build-source'
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-output-${{ github.run_id }}
+          path: ${{ runner.temp }}/miatoll-kernel
+
+      - name: ♻️ 3b. Download kernel from an earlier run
+        if: (inputs.run_type == 'full' || inputs.run_type == 'recovery-only') && inputs.kernel_source_mode == 'previous-run' && inputs.kernel_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-output-${{ inputs.kernel_run_id }}
+          run-id: ${{ inputs.kernel_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/miatoll-kernel
+
+      # =========================================================================
+      # SECTION B — METADATA
+      # =========================================================================
+      - name: 🏷️ 4. Prepare build info
+        id: meta
+        env:
+          DEVICE_INPUT: ${{ inputs.device_codename }}
+          BUILD_TYPE: ${{ inputs.fox_build_type }}
+          TREE_BRANCH: ${{ inputs.device_tree_branch }}
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+          TREE_REPO: ${{ inputs.device_tree_repo }}
+        run: |
+          set -euo pipefail
+
+          BUILD_DATE="$(date -u +%Y%m%d-%H%M)"
+          BUILD_DATE_HUMAN="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          SAFE_DEVICE="${DEVICE_INPUT//[^A-Za-z0-9._-]/_}"
+          SHORT_SHA="$(git ls-remote "${TREE_REPO}" "${TREE_BRANCH}" 2>/dev/null | head -n1 | cut -c1-7 || true)"
+          [ -n "${SHORT_SHA}" ] || SHORT_SHA=0000000
+          TAG="${SAFE_DEVICE}-${BUILD_DATE}-${SHORT_SHA}"
+          ARTIFACT_NAME="orangefox-${SAFE_DEVICE}-${BUILD_DATE}"
+
+          # OrangeFox release string (e.g. R12.0), straight from the vendor tree.
+          set +o pipefail
+          FOX_RELEASE="$(curl -sSL --max-time 20 \
+            https://gitlab.com/OrangeFox/vendor/recovery/-/raw/main/OrangeFox_vendor.sh 2>/dev/null \
+            | sed -n 's/^export FOX_INTERNAL_RELEASE="\{0,1\}\([^"[:space:];]*\)"\{0,1\};*$/\1/p' | head -n1 || true)"
+          set -o pipefail
+          [ -n "${FOX_RELEASE}" ] || FOX_RELEASE="R12.x"
+
+          {
+            echo "build_date=${BUILD_DATE}"
+            echo "build_date_human=${BUILD_DATE_HUMAN}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "tag=${TAG}"
+            echo "artifact_name=${ARTIFACT_NAME}"
+            echo "fox_release=${FOX_RELEASE}"
+            echo "target=${{ inputs.build_target }}"
+            echo "tree_branch=${TREE_BRANCH}"
+            echo "manifest_branch=${MANIFEST_BRANCH}"
+            echo "build_type=${BUILD_TYPE}"
+            echo "runner=${{ inputs.runner_label }}"
+            echo "swap_gb=${{ inputs.swap_size_gb }}"
+            echo "trim=${TRIM_MANIFEST}"
+            echo "run_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "ART_DIR=${GITHUB_WORKSPACE}/artifacts"
+            echo "FOX_RELEASE=${FOX_RELEASE}"
+          } >> "${GITHUB_ENV}"
+
+          date +%s > "${RUNNER_TEMP}/build_start_epoch"
+          echo "OrangeFox ${FOX_RELEASE} · ${DEVICE_INPUT} · ${BUILD_DATE} · tag ${TAG}"
+
+      # =========================================================================
+      # SECTION C — fox_16.0 MANIFEST (MINIMAL / TRIMMED), DEVICE TREE, LUNCH
+      # =========================================================================
+      - name: 🔄 5. Sync OrangeFox source
+        id: sync
+        env:
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+          DEVICE_INPUT: ${{ inputs.device_codename }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${SRC_DIR}"
+          cd "${SRC_DIR}"
+
+          # No source or compiler cache is staged on this disk. The source is
+          # fetched shallowly on each hosted run; build output stays in OUT_DIR.
+          echo "::notice::Source-tree and compiler caches are disabled; no full-checkout copy will consume runner disk."
+
+          # ---- Use Gerrit's tracking `stable` branch for git-repo. A tag pin
+          #      is detached and makes repo warn that it cannot receive updates;
+          #      `main` is unsigned and falls back noisily. Gerrit recommends
+          #      `repo init --repo-rev=stable` for the tracking warning.
+          REPO_VERSION="stable"
+          if [ -x "${REPO_BASE:-/nonexistent}/repo" ]; then
+            sudo install -m 0755 "${REPO_BASE}/repo" /usr/local/bin/repo || true
+          fi
+
+          # `repo init --depth=1` makes every project a shallow clone, which
+          # keeps .repo small. `stable` tracks upstream updates and avoids the
+          # detached-tag warning shown in the run log.
+          repo init --depth=1 --no-clone-bundle --repo-rev="${REPO_VERSION}" \
+            -u https://gitlab.com/OrangeFox/Manifest.git -b "${MANIFEST_BRANCH}"
+
+          # ---- Local manifest: the supported way to CLOSE projects out of an
+          #      upstream manifest without editing files repo owns. repo loads
+          #      .repo/local_manifests/*.xml last, so these <remove-project>
+          #      entries win over default.xml / twrp-default.xml / fox.xml /
+          #      remove-minimal.xml.
+          TRIM_FILE="${SRC_DIR}/.repo/local_manifests/00-ci-trim.xml"
+
+          # Reference trees shipped for OrangeFox's own mondrian bring-up.
+          TRIM_REFERENCE=(
+            device/xiaomi/mondrian
+            device/xiaomi/sm84xx-common
+          )
+          # Web / NAS / remote-storage extras (only in `aggressive`).
+          TRIM_EXTRAS=(
+            external/ttyd
+            external/libwebsockets
+            external/libuv
+            external/json-c
+            external/rclone
+            prebuilts/fox-go
+            prebuilts/fox-ndk
+            external/fox-cargo
+          )
+
+          TRIM_PATHS=()
+          case "${TRIM_MANIFEST}" in
+            none)
+              echo "::notice::trim_manifest=none — syncing the official manifest unmodified."
+              ;;
+            reference-only)
+              TRIM_PATHS=("${TRIM_REFERENCE[@]}")
+              ;;
+            aggressive)
+              # prebuilts/fox-rust is deliberately KEPT: external/foxcli (the
+              # Rust `fox` CLI required by bootable/recovery) builds against it.
+              TRIM_PATHS=("${TRIM_REFERENCE[@]}" "${TRIM_EXTRAS[@]}")
+              echo "::notice::trim_manifest=aggressive — web/NAS/Rust extras removed (foxcli's fox-rust kept)."
+              ;;
+            *)
+              echo "::error::Unknown trim_manifest '${TRIM_MANIFEST}'"; exit 1
+              ;;
+          esac
+
+          mkdir -p "$(dirname "${TRIM_FILE}")"
+          {
+            echo '<?xml version="1.0" encoding="UTF-8"?>'
+            echo '<!-- Generated by miatoll.yml — do not edit by hand. -->'
+            echo "<!-- profile: ${TRIM_MANIFEST} | device: ${DEVICE_INPUT} -->"
+            echo '<manifest>'
+            for p in "${TRIM_PATHS[@]}"; do
+              echo "  <remove-project path=\"${p}\" />"
+            done
+            echo '</manifest>'
+          } > "${TRIM_FILE}"
+          echo "::group::local manifest (${TRIM_MANIFEST})"
+          cat "${TRIM_FILE}"
+          echo "::endgroup::"
+
+          # ---- repo sync. --fail-fast is intentional: a broken project must
+          #      fail the job, not silently yield a partial tree.
+          JOBS="$(nproc --all)"; [ "${JOBS}" -ge 4 ] || JOBS=4
+          SYNCED=0
+          for attempt in 1 2 3; do
+            EXTRA=()
+            # Attempt 2 force-syncs (clears a half-finished checkout);
+            # attempt 3 drops -c, the most tolerant form.
+            [ "${attempt}" -eq 2 ] && EXTRA+=(--force-sync)
+            echo "::group::repo sync — attempt ${attempt} (jobs=${JOBS})"
+            if [ "${attempt}" -eq 3 ]; then
+              repo sync -j"${JOBS}" --no-clone-bundle --no-tags "${EXTRA[@]+"${EXTRA[@]}"}" && SYNCED=1
+            else
+              repo sync -c -j"${JOBS}" --no-clone-bundle --no-tags --fail-fast "${EXTRA[@]+"${EXTRA[@]}"}" && SYNCED=1
+            fi
+            echo "::endgroup::"
+            if [ "${SYNCED}" -eq 1 ]; then break; fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "::error::repo sync failed 3x — a real manifest/network error. Not ignored by design."
+              exit 1
+            fi
+            echo "::warning::repo sync attempt ${attempt} failed — retrying in 20 s"
+            sleep 20
+          done
+          echo "::notice::repo sync completed; source size and remaining disk are shown below."
+          du -sh . .repo 2>/dev/null || true
+          df -hT "${SRC_DIR}"
+          echo "sync_ok=true" >> "${GITHUB_OUTPUT}"
+
+      - name: 🔍 6. Verify source tree
+        id: verify
+        env:
+          DEVICE_INPUT: ${{ inputs.device_codename }}
+        run: |
+          set -euo pipefail
+          cd "${SRC_DIR}"
+
+          # ---- Required projects: without these, mka cannot produce miatoll.
+          REQUIRED=(
+            build/envsetup.sh
+            build/make
+            build/soong
+            bootable/recovery
+            vendor/recovery
+            vendor/twrp/config/common.mk
+            device/qcom/twrp-common
+            external/foxcli
+            external/rust/android-crates-io
+            external/bash
+            external/libncurses
+            external/ntfs-3g
+            prebuilts/tools-lineage
+          )
+          MISSING=()
+          for path in "${REQUIRED[@]}"; do
+            [ -e "${path}" ] || MISSING+=("${path}")
+          done
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Manifest is missing required projects: ${MISSING[*]}"
+            echo "         If you used trim_manifest=aggressive, re-run with reference-only."
+            exit 1
+          fi
+          echo "✔ all required projects present ($(echo "${#REQUIRED[@]}") checked)"
+
+          # ---- Confirm the trim really took effect (dirs must be absent).
+          if [ "${TRIM_MANIFEST}" != "none" ]; then
+            PRESENT=()
+            for path in device/xiaomi/mondrian device/xiaomi/sm84xx-common; do
+              [ -e "${path}" ] && PRESENT+=("${path}")
+            done
+            if [ "${#PRESENT[@]}" -gt 0 ]; then
+              echo "::warning::Trim did not remove: ${PRESENT[*]} (manifest may have moved these paths)."
+            else
+              echo "✔ reference device trees trimmed"
+            fi
+          fi
+
+          # ---- Manifest audit: follow <include> chains and count what survives.
+          python3 - "${TRIM_MANIFEST}" <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          profile = sys.argv[1]
+          base = '.repo/manifests'
+          projects, removed, seen = [], set(), set()
+          def load(path, depth=0):
+              if not os.path.exists(path) or path in seen or depth > 12:
+                  return
+              seen.add(path)
+              try:
+                  root = ET.parse(path).getroot()
+              except ET.ParseError as e:
+                  print(f"::warning::cannot parse {path}: {e}"); return
+              for el in root:
+                  if el.tag == 'project':
+                      projects.append((el.get('path') or '', el.get('name') or ''))
+                  elif el.tag == 'remove-project':
+                      if el.get('name'): removed.add(el.get('name'))
+                      if el.get('path'): removed.add(el.get('path'))
+                  elif el.tag == 'include':
+                      load(os.path.join(os.path.dirname(path), el.get('name')), depth + 1)
+          load(os.path.join(base, 'default.xml'))
+          for extra in os.listdir('.repo/local_manifests') if os.path.isdir('.repo/local_manifests') else []:
+              load(os.path.join('.repo/local_manifests', extra))
+          active = [p for p in projects if p[0] not in removed and p[1] not in removed]
+          print(f"manifest audit [{profile}]: {len(projects)} declared · {len(removed)} removed · {len(active)} active projects")
+          for bad in ('device/xiaomi/mondrian', 'device/xiaomi/sm84xx-common'):
+              if any(bad in p[0] or bad in p[1] for p in active):
+                  print(f"::warning::{bad} is still active in the manifest")
+          print(f"removed_ids={len(removed)};active={len(active)}")
+          PY
+
+          # ---- Snapshot of what got synced.
+          echo "::group::Manifest snapshot"
+          for d in bootable/recovery vendor/recovery vendor/twrp external/foxcli; do
+            git -C "${d}" log -1 --pretty="%-28s %h %s" 2>/dev/null || echo "${d}: (no git)"
+          done
+          echo "::endgroup::"
+
+          echo "::group::Synced tree size"
+          du -sh . 2>/dev/null || true
+          du -sh .repo 2>/dev/null || true
+          df -h "${SRC_DIR}"
+          echo "::endgroup::"
+
+      - name: 🗑️ 7. Delete repo metadata
+        if: inputs.strip_repo_metadata
+        run: |
+          set -euo pipefail
+          cd "${SRC_DIR}"
+
+          # Hosted runners are ephemeral; no complete source-tree cache is
+          # kept. Once sync and verification pass, .repo metadata is not needed
+          # by the build and can be removed to reclaim space.
+          BEFORE="$(du -sm .repo 2>/dev/null | awk '{print $1}' || echo 0)"
+          rm -rf .repo
+          AFTER_FREE="$(df -BG --output=avail "${SRC_DIR}" | tail -n1 | tr -dc '0-9')"
+          echo "Removed .repo (${BEFORE} MB) — free on build disk: ${AFTER_FREE} GB"
+          df -h "${SRC_DIR}"
+
+      - name: 🌳 8. Clone device tree
+        env:
+          DEVICE_INPUT: ${{ inputs.device_codename }}
+          TREE_REPO: ${{ inputs.device_tree_repo }}
+          TREE_BRANCH: ${{ inputs.device_tree_branch }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${DEVICE_INPUT}" =~ ^[a-z0-9_]+$ ]]; then
+            echo "::error::Invalid device codename '${DEVICE_INPUT}'"; exit 1
+          fi
+          if ! [[ "${TREE_BRANCH}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid device tree branch '${TREE_BRANCH}'"; exit 1
+          fi
+          if [ -n "${TREE_REPO}" ] && ! [[ "${TREE_REPO}" =~ ^https://[^[:space:]]+$ ]]; then
+            echo "::error::device_tree_repo must be an https:// git URL"; exit 1
+          fi
+
+          DEST="${SRC_DIR}/device/xiaomi/${DEVICE_INPUT}"
+          rm -rf "${DEST}"
+          mkdir -p "$(dirname "${DEST}")"
+
+          for attempt in 1 2 3; do
+            echo "::group::Cloning ${TREE_REPO} (${TREE_BRANCH}) — attempt ${attempt}"
+            if [[ "${TREE_REPO%.git}" == "https://github.com/${GITHUB_REPOSITORY}" ]]; then
+              AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)"
+              CLONE_OK=0
+              git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth=1 --single-branch -b "${TREE_BRANCH}" "${TREE_REPO}" "${DEST}" && CLONE_OK=1
+            else
+              CLONE_OK=0
+              git clone --depth=1 --single-branch -b "${TREE_BRANCH}" "${TREE_REPO}" "${DEST}" && CLONE_OK=1
+            fi
+            if [ "${CLONE_OK}" -eq 1 ]; then
+              echo "::endgroup::"; break
+            fi
+            echo "::endgroup::"; rm -rf "${DEST}"
+            if [ "${attempt}" = "3" ]; then
+              echo "::error::Could not clone the device tree (URL/branch/visibility)."; exit 1
+            fi
+            sleep 10
+          done
+          git -C "${DEST}" lfs pull >/dev/null 2>&1 || true
+
+          cd "${DEST}"
+
+          # ---- Sanity-check the tree this workflow targets. The product
+          #      makefile is resolved by precedence rather than hardcoded, so a
+          #      renamed tree (fox_<device>.mk) still passes.
+          for f in BoardConfig.mk AndroidProducts.mk device.mk vendorsetup.sh; do
+            [ -f "${f}" ] || { echo "::error::Device tree is missing ${f}"; exit 1; }
+          done
+          PRODUCT_MK=""
+          for cand in "twrp_${DEVICE_INPUT}.mk" "fox_${DEVICE_INPUT}.mk"; do
+            if [ -f "${cand}" ]; then PRODUCT_MK="${cand}"; break; fi
+          done
+          if [ -z "${PRODUCT_MK}" ]; then
+            PRODUCT_MK="$(ls -1 ./*_"${DEVICE_INPUT}".mk 2>/dev/null | head -n1 || true)"
+          fi
+          if [ -z "${PRODUCT_MK}" ]; then
+            echo "::error::No product makefile (*_${DEVICE_INPUT}.mk) in the device tree."
+            ls -1 ./*.mk || true
+            exit 1
+          fi
+          echo "product makefile: ${PRODUCT_MK}"
+          echo "PRODUCT_MK=${PRODUCT_MK}" >> "${GITHUB_ENV}"
+
+          # The product must be registered for lunch, or lunch cannot see it.
+          if ! grep -q "${DEVICE_INPUT}" AndroidProducts.mk; then
+            echo "::error::AndroidProducts.mk does not register ${DEVICE_INPUT} — lunch would never find it."
+            exit 1
+          fi
+
+          # ---- Kernel payload. vendorsetup.sh forces FOX_VARIANT=FBEv2 for this
+          #      tree, and BoardConfig.mk then requires the split triplet
+          #      Image.gz + dtbo + dtb, failing hard if one is absent.
+          is_lfs_pointer() {
+            [ -f "$1" ] && [ "$(stat -c%s "$1")" -lt 200 ] && head -c 64 "$1" | grep -q 'git-lfs'
+          }
+          KDIR="prebuilt/fbev2"
+          if [ -f "${KDIR}/Image.gz" ]; then
+            for f in Image.gz dtbo dtb; do
+              p="${KDIR}/${f}"
+              [ -f "${p}" ] || { echo "::error::FBEv2 split layout requires ${p}"; exit 1; }
+              if is_lfs_pointer "${p}"; then
+                echo "::warning::${p} is a Git LFS pointer — pulling the real blob."
+                git lfs pull --include="${p}" >/dev/null 2>&1 || true
+                if is_lfs_pointer "${p}"; then
+                  echo "::error::${p} is still an LFS pointer. Re-commit the binary."
+                  exit 1
+                fi
+              fi
+              echo "prebuilt ${f}: $(stat -c%s "${p}") bytes"
+            done
+            echo "FBEv2 split prebuilt layout verified (Image.gz + dtbo + dtb)"
+          else
+            echo "::notice::No prebuilt/fbev2/Image.gz — falling back to the legacy Image.gz-dtb layout."
+            for f in prebuilt/Image.gz-dtb prebuilt/dtbo.img; do
+              [ -f "${f}" ] || { echo "::error::Missing legacy prebuilt ${f}"; exit 1; }
+            done
+          fi
+
+      - name: 🦊 8b. Use mirrored OrangeFox Recovery source
+        env:
+          UI_REPO: ${{ inputs.device_tree_repo }}
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+        run: |
+          set -euo pipefail
+          case "${MANIFEST_BRANCH}" in
+            12.1|fox_12.1) UI_BRANCH=ui-fox_12.1 ;;
+            16.0|fox_16.0) UI_BRANCH=ui-fox_16.0 ;;
+            *) echo "::error::No mirrored Recovery UI branch is mapped for ${MANIFEST_BRANCH}"; exit 1 ;;
+          esac
+          UI_CLONE="${RUNNER_TEMP}/orangefox-recovery-ui"
+          UI_DEST="${SRC_DIR}/bootable/recovery"
+          rm -rf "${UI_CLONE}"
+          git clone --depth=1 --single-branch --branch "${UI_BRANCH}" "${UI_REPO}" "${UI_CLONE}"
+          git -C "${UI_CLONE}" lfs pull >/dev/null 2>&1 || true
+          [ -f "${UI_CLONE}/Android.bp" ] || [ -f "${UI_CLONE}/Android.mk" ] || {
+            echo "::error::${UI_BRANCH} does not look like a bootable/recovery source branch"; exit 1;
+          }
+          rm -rf "${UI_DEST}"
+          mv "${UI_CLONE}" "${UI_DEST}"
+          echo "Using mirrored recovery source ${UI_REPO}@${UI_BRANCH} ($(git -C "${UI_DEST}" rev-parse --short HEAD))."
+
+      - name: 💉 9. Inject kernel
+        if: (inputs.run_type == 'full' || inputs.run_type == 'recovery-only') && (inputs.kernel_source_mode == 'build-source' || (inputs.kernel_source_mode == 'previous-run' && inputs.kernel_run_id != ''))
+        env:
+          DEVICE_INPUT: ${{ inputs.device_codename }}
+        run: |
+          set -euo pipefail
+          TREE="${SRC_DIR}/device/xiaomi/${DEVICE_INPUT}"
+          KERNEL_OUT="${RUNNER_TEMP}/miatoll-kernel/kernel_out"
+          IMAGE="${KERNEL_OUT}/Image.gz-dtb"
+          FBEV2="${TREE}/prebuilt/fbev2"
+          test -s "${IMAGE}" || { echo "::error::Kernel job artifact is missing ${IMAGE}"; exit 1; }
+          test -s "${FBEV2}/Image.gz-dtb" || { echo "::error::FBEv2 tree prebuilt Image.gz-dtb is missing"; exit 1; }
+          DTB_DIR="${KERNEL_OUT}/dtbs"
+          if ! find "${DTB_DIR}" -type f -name '*.dtb' -print -quit 2>/dev/null | grep -q .; then
+            echo "::error::The kernel job did not provide any miatoll DTBs; refusing to mix kernel and stale DTBs."
+            exit 1
+          fi
+          DTBO="${FBEV2}/dtbo.img"
+          [ -s "${DTBO}" ] || DTBO="${FBEV2}/dtbo"
+          test -s "${DTBO}" || { echo "::error::FBEv2 tree prebuilt DTBO is missing"; exit 1; }
+
+          # This tree's FBEv2 BoardConfig selects prebuilt/fbev2. Replace its
+          # kernel and DTBs with the freshly compiled matching outputs; keep the
+          # device-tree FBEv2 DTBO intact.
+          cp -f "${IMAGE}" "${FBEV2}/Image.gz-dtb"
+          rm -rf "${FBEV2}/dtbs"
+          cp -a "${DTB_DIR}" "${FBEV2}/dtbs"
+          test -s "${FBEV2}/Image.gz-dtb"
+          test -s "${DTBO}"
+          echo "Using built FBEv2 kernel image: $(stat -c%s "${FBEV2}/Image.gz-dtb") bytes"
+          find "${FBEV2}/dtbs" -type f -name '*.dtb' -printf '%f %s bytes\n'
+
+      - name: 🍽️ 10. Select lunch target
+        id: lunch
+        env:
+          DEVICE_INPUT: ${{ inputs.device_codename }}
+          LUNCH_VARIANT: ${{ inputs.lunch_variant }}
+          BUILD_TYPE: ${{ inputs.fox_build_type }}
+        run: |
+          set -euo pipefail
+          cd "${SRC_DIR}"
+
+          export FOX_BUILD_DEVICE="${DEVICE_INPUT}"
+          export FOX_BUILD_TYPE="${BUILD_TYPE}"
+          export FOX_VARIANT=FBEv2
+          export LANG="${LANG:-C.UTF-8}"
+          export LC_ALL="${LC_ALL:-C.UTF-8}"
+
+          for f in AndroidProducts.mk twrp_miatoll.mk; do
+            [ -f "device/xiaomi/${DEVICE_INPUT}/${f}" ] || {
+              echo "::error::Missing device/xiaomi/${DEVICE_INPUT}/${f}"
+              exit 1
+            }
+          done
+          printf 'AndroidProducts.mk lunch declarations:\n'
+          grep -A8 'COMMON_LUNCH_CHOICES' "device/xiaomi/${DEVICE_INPUT}/AndroidProducts.mk" || true
+
+          # envsetup and vendorsetup are shell helpers; capture their status without errexit/nounset.
+          set +e +u
+          source build/envsetup.sh
+          ENVSETUP_RC=$?
+          set -euo pipefail
+          if [ "${ENVSETUP_RC}" -ne 0 ]; then
+            echo "::warning::build/envsetup.sh returned ${ENVSETUP_RC}; continuing to lunch."
+          fi
+
+          set +e +u
+          source "device/xiaomi/${DEVICE_INPUT}/vendorsetup.sh" "${DEVICE_INPUT}"
+          VENDORSETUP_RC=$?
+          set -euo pipefail
+          if [ "${VENDORSETUP_RC}" -ne 0 ]; then
+            echo "::warning::vendorsetup.sh returned ${VENDORSETUP_RC}."
+          fi
+          command -v lunch >/dev/null || {
+            echo "::error::build/envsetup.sh did not define lunch."
+            exit 1
+          }
+
+          CHOICES="$(grep -h 'COMMON_LUNCH_CHOICES' -A12 \
+            "device/xiaomi/${DEVICE_INPUT}/AndroidProducts.mk" \
+            | tr ' \\\t' '\n\n ' \
+            | grep -E '^[a-z0-9_]+-[a-z0-9_]+-(eng|userdebug|user)$' \
+            | sort -u || true)"
+          CANDIDATES=()
+          for variant in eng userdebug user; do
+            while IFS= read -r choice; do
+              [ -n "${choice}" ] || continue
+              [[ "${choice}" == *-"${LUNCH_VARIANT}-${variant}" ]] && CANDIDATES+=("${choice}")
+            done <<< "${CHOICES}"
+          done
+          if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+            echo "::warning::No declared lunch choice uses release '${LUNCH_VARIANT}'; trying the tree's standard twrp product."
+            CANDIDATES=("twrp_${DEVICE_INPUT}-${LUNCH_VARIANT}-eng")
+          fi
+
+          LUNCH_COMBO=""
+          LUNCH_PRODUCT=""
+          LUNCH_DEVICE=""
+          LAST_PRODUCT_DIAG=""
+          LAST_DEVICE_DIAG=""
+          LAST_LUNCH_RC=0
+          for combo in "${CANDIDATES[@]}"; do
+            echo "Trying declared lunch combo: ${combo}"
+            set +e +u
+            lunch "${combo}"
+            LAST_LUNCH_RC=$?
+            PRODUCT_DIAG="$(get_build_var TARGET_PRODUCT 2>&1)"
+            PRODUCT_RC=$?
+            DEVICE_DIAG="$(get_build_var TARGET_DEVICE 2>&1)"
+            DEVICE_RC=$?
+            set -euo pipefail
+
+            ACTUAL_PRODUCT="$(printf '%s\n' "${PRODUCT_DIAG}" | tail -n 1 | tr -d '\r')"
+            ACTUAL_DEVICE="$(printf '%s\n' "${DEVICE_DIAG}" | tail -n 1 | tr -d '\r')"
+            echo "Resolved: product='${ACTUAL_PRODUCT:-unset}' device='${ACTUAL_DEVICE:-unset}' (lunch rc=${LAST_LUNCH_RC})"
+
+            if [ "${LAST_LUNCH_RC}" -eq 0 ] \
+              && [ "${PRODUCT_RC}" -eq 0 ] \
+              && [ "${DEVICE_RC}" -eq 0 ] \
+              && [ "${ACTUAL_PRODUCT}" = "${combo%%-*}" ] \
+              && [ "${ACTUAL_DEVICE}" = "${DEVICE_INPUT}" ]; then
+              LUNCH_COMBO="${combo}"
+              LUNCH_PRODUCT="${ACTUAL_PRODUCT}"
+              LUNCH_DEVICE="${ACTUAL_DEVICE}"
+              break
+            fi
+            LAST_PRODUCT_DIAG="${PRODUCT_DIAG}"
+            LAST_DEVICE_DIAG="${DEVICE_DIAG}"
+            echo "::warning::Rejected ${combo}: resolved product/device did not match the requested device."
+          done
+
+          if [ -z "${LUNCH_COMBO}" ]; then
+            echo "::error::No valid lunch target for device '${DEVICE_INPUT}' and release '${LUNCH_VARIANT}'."
+            echo "Declared choices: ${CHOICES:-<none>}"
+            echo "Tried choices: ${CANDIDATES[*]}"
+            echo "Last get_build_var TARGET_PRODUCT output:"
+            printf '%s\n' "${LAST_PRODUCT_DIAG}" | tail -n 20
+            echo "Last get_build_var TARGET_DEVICE output:"
+            printf '%s\n' "${LAST_DEVICE_DIAG}" | tail -n 20
+            echo "Review the unsuppressed lunch/Soong output above for the underlying build-system error."
+            exit 1
+          fi
+
+          echo "Selected ${LUNCH_COMBO}: TARGET_PRODUCT=${LUNCH_PRODUCT}, TARGET_DEVICE=${LUNCH_DEVICE}"
+          {
+            echo "LUNCH_COMBO=${LUNCH_COMBO}"
+            echo "TARGET_PRODUCT=${LUNCH_PRODUCT}"
+            echo "TARGET_DEVICE=${LUNCH_DEVICE}"
+            echo "FOX_VARIANT=FBEv2"
+          } >> "${GITHUB_ENV}"
+
+      # =========================================================================
+      # SECTION D — COMPILE
+      # =========================================================================
+      - name: 🔨 11. Compile ${{ inputs.build_target }}
+        id: compile
+        env:
+          BUILD_TARGET: ${{ inputs.build_target }}
+          DEVICE_INPUT: ${{ inputs.device_codename }}
+          LANG_DEFAULT: ${{ inputs.fox_default_language }}
+          ALLOW_MISSING: ${{ inputs.allow_missing_dependencies }}
+          CLEAN: ${{ inputs.clean_build }}
+          JOBS_INPUT: ${{ inputs.make_jobs }}
+          ALL_CORES: ${{ inputs.use_all_cores }}
+          STALL_MIN: ${{ inputs.stall_timeout_min }}
+          MAINTAINER_VAR: ${{ vars.OF_MAINTAINER }}
+          BUILD_TYPE: ${{ inputs.fox_build_type }}
+        run: |
+          set -euo pipefail
+          cd "${SRC_DIR}"
+
+          export FOX_BUILD_DEVICE="${DEVICE_INPUT}"
+          export FOX_BUILD_TYPE="${BUILD_TYPE}"
+          export FOX_VARIANT="FBEv2"
+          # Soong requires UTF-8; the recovery UI language is configured separately.
+          export LC_ALL="${LC_ALL:-C.UTF-8}"
+          export LANG="${LANG:-C.UTF-8}"
+          export TW_DEFAULT_LANGUAGE="${LANG_DEFAULT:-en}"
+          export OF_MAINTAINER="${MAINTAINER_VAR:-${GITHUB_REPOSITORY_OWNER}}"
+          export ALLOW_MISSING_DEPENDENCIES="${ALLOW_MISSING}"
+          export OUT_DIR="${OUT_DIR}"
+          export TMPDIR="${TMP_DIR}" TMP="${TMP_DIR}" TEMP="${TMP_DIR}"
+          export _JAVA_OPTIONS="-Xmx4g"
+          # A too-low Go memory limit makes soong garbage-collect nonstop (looks frozen).
+          MEM_GB="$(awk '/^MemTotal:/{print int($2/1048576)}' /proc/meminfo)"
+          export GOMEMLIMIT="$((MEM_GB * 3 / 4))GiB" GOGC="75"
+          ulimit -n 65536 2>/dev/null || true
+
+          if [ "${CLEAN}" = "true" ]; then
+            echo "CLEAN_BUILD=true → wiping ${OUT_DIR}"
+            rm -rf "${OUT_DIR}"; mkdir -p "${OUT_DIR}"
+          fi
+
+          NPROC="$(nproc --all)"
+          JOBS="${JOBS_INPUT:-2}"
+          if ! [[ "${JOBS}" =~ ^[0-9]+$ ]] || [ "${JOBS}" -lt 1 ]; then JOBS=2; fi
+          if [ "${ALL_CORES}" = "true" ] || [ "${JOBS}" -gt "${NPROC}" ]; then JOBS="${NPROC}"; fi
+          export GOMAXPROCS="${JOBS}"
+          echo "mka -j${JOBS} on ${NPROC} cores · OUT_DIR=${OUT_DIR} · TMPDIR=${TMPDIR}"
+          free -h || true
+          swapon --show || true
+
+          set +e +u
+          source build/envsetup.sh
+          ENVSETUP_RC=$?
+          set -euo pipefail
+          if [ "${ENVSETUP_RC}" -ne 0 ]; then
+            echo "::warning::build/envsetup.sh returned ${ENVSETUP_RC}; continuing to lunch."
+          fi
+
+          set +e +u
+          source "device/xiaomi/${DEVICE_INPUT}/vendorsetup.sh" "${DEVICE_INPUT}"
+          VENDORSETUP_RC=$?
+          set -euo pipefail
+          if [ "${VENDORSETUP_RC}" -ne 0 ]; then
+            echo "::warning::vendorsetup.sh returned ${VENDORSETUP_RC}."
+          fi
+
+          set +e +u
+          lunch "${LUNCH_COMBO}"
+          LUNCH_RC=$?
+          ACTUAL_PRODUCT="$(get_build_var TARGET_PRODUCT 2>&1)"
+          PRODUCT_RC=$?
+          ACTUAL_DEVICE="$(get_build_var TARGET_DEVICE 2>&1)"
+          DEVICE_RC=$?
+          set -euo pipefail
+          ACTUAL_PRODUCT="$(printf '%s\n' "${ACTUAL_PRODUCT}" | tail -n 1 | tr -d '\r')"
+          ACTUAL_DEVICE="$(printf '%s\n' "${ACTUAL_DEVICE}" | tail -n 1 | tr -d '\r')"
+          if [ "${LUNCH_RC}" -ne 0 ] || [ "${PRODUCT_RC}" -ne 0 ] \
+            || [ "${DEVICE_RC}" -ne 0 ] || [ "${ACTUAL_PRODUCT}" != "${TARGET_PRODUCT}" ] \
+            || [ "${ACTUAL_DEVICE}" != "${DEVICE_INPUT}" ]; then
+            echo "::error::Build-step lunch validation failed: product='${ACTUAL_PRODUCT:-unset}' device='${ACTUAL_DEVICE:-unset}'."
+            exit 1
+          fi
+
+          # The device tree points to a maintainer-local Magisk archive; omit it when absent.
+          if [ -n "${FOX_USE_SPECIFIC_MAGISK_ZIP:-}" ] && [ ! -f "${FOX_USE_SPECIFIC_MAGISK_ZIP}" ]; then
+            echo "::notice::FOX_USE_SPECIFIC_MAGISK_ZIP -> ${FOX_USE_SPECIFIC_MAGISK_ZIP} does not exist; unsetting it."
+            unset FOX_USE_SPECIFIC_MAGISK_ZIP
+            echo "FOX_USE_SPECIFIC_MAGISK_ZIP=" >> "${GITHUB_ENV}"
+          fi
+          echo "building TARGET_PRODUCT=${TARGET_PRODUCT} FOX_VARIANT=${FOX_VARIANT:-}"
+
+          # Build adbd explicitly because the recovery ramdisk requires it.
+          # The previous run stalled at 99% on Soong's final `cp soong_build`
+          # and was terminated (143). Emit periodic disk/inode/memory and
+          # process-state snapshots so a blocked copy can be distinguished from
+          # a full filesystem, OOM pressure, or a dead runner.
+          LOG="${GITHUB_WORKSPACE}/build.log"
+          METRICS_LOG="${GITHUB_WORKSPACE}/build-resource-watch.log"
+          rm -f "${METRICS_LOG}"
+          (
+            set -o pipefail
+            set +u
+            mka -j"${JOBS}" adbd "${BUILD_TARGET}" 2>&1 | tee "${LOG}"
+          ) &
+          BUILD_PID=$!
+          (
+            STALL_MIN="${STALL_MIN%.*}"; TICK=0
+            while kill -0 "${BUILD_PID}" 2>/dev/null; do
+              sleep 60
+              kill -0 "${BUILD_PID}" 2>/dev/null || break
+              TICK=$((TICK + 1))
+              SILENT=$(( ($(date +%s) - $(stat -c %Y "${LOG}" 2>/dev/null || date +%s)) / 60 ))
+              STALLED=0
+              if [ "${STALL_MIN:-0}" -gt 0 ] && [ "${SILENT}" -ge "${STALL_MIN}" ]; then STALLED=1; fi
+              if [ $((TICK % 5)) -eq 0 ] || [ "${STALLED}" -eq 1 ]; then
+                {
+                  echo "=== heartbeat $(date -u -Is) · silent ${SILENT} min ==="
+                  df -h "${OUT_DIR}" 2>&1 || true
+                  df -i "${OUT_DIR}" 2>&1 || true
+                  free -h 2>&1 || true
+                  vmstat 1 3 2>&1 || true
+                  ps -eo pid,stat,wchan:28,etime,pcpu,rss,comm --sort=-rss | head -n 12 || true
+                } | tee -a "${METRICS_LOG}"
+              fi
+              if [ "${STALLED}" -eq 1 ]; then
+                echo "::error::No build output for ${SILENT} min. Stopping the compile."
+                pkill -TERM -x ninja || true
+                pkill -TERM -f 'soong_build|soong_ui|ckati' || true
+                sleep 30
+                pkill -KILL -x ninja || true
+                pkill -KILL -f 'soong_build|soong_ui|ckati' || true
+                break
+              fi
+            done
+          ) &
+          WATCH_PID=$!
+          set +e
+          wait "${BUILD_PID}"
+          STATUS=$?
+          kill "${WATCH_PID}" 2>/dev/null || true
+          wait "${WATCH_PID}" 2>/dev/null || true
+          set -e
+
+          if [ "${STATUS}" -ne 0 ]; then
+            echo "=== failed-build filesystem and memory diagnostics ==="
+            df -hT "${SRC_DIR}" "${OUT_DIR}" || true
+            df -i "${SRC_DIR}" "${OUT_DIR}" || true
+            free -h || true
+            dmesg -T 2>/dev/null | tail -n 60 || true
+            tail -n 100 "${LOG}" || true
+            tail -n 80 "${METRICS_LOG}" || true
+            echo "::error::mka failed (exit ${STATUS}); the last copy-stage resource snapshots are included above."
+            exit "${STATUS}"
+          fi
+
+          echo "::group::out/target/product/${DEVICE_INPUT}"
+          ls -lh "${OUT_DIR}/target/product/${DEVICE_INPUT}/" 2>/dev/null | head -n 40 || true
+          echo "::endgroup::"
+
+      # =========================================================================
+      # SECTION E — PACKAGE, CHECKSUMS, RELEASE NOTES
+      # =========================================================================
+      - name: 📦 12. Package files and checksums
+        id: package
+        if: success()
+        env:
+          DEVICE_INPUT: ${{ inputs.device_codename }}
+          BUILD_TARGET: ${{ inputs.build_target }}
+        run: |
+          set -euo pipefail
+          TARGET_OUT="${OUT_DIR}/target/product/${DEVICE_INPUT}"
+          ART_DIR="${GITHUB_WORKSPACE}/artifacts"
+          mkdir -p "${ART_DIR}"
+          shopt -s nullglob
+
+          [ -d "${TARGET_OUT}" ] || { echo "::error::Missing ${TARGET_OUT}"; exit 1; }
+
+          # ---- Flashable installer zip (not always produced) -------------------
+          zips=("${TARGET_OUT}"/OrangeFox-*.zip)
+          if [ "${#zips[@]}" -gt 0 ]; then
+            cp -p "${zips[0]}" "${ART_DIR}/"
+            echo "installer: $(basename "${zips[0]}")"
+          else
+            echo "::warning::No OrangeFox-*.zip produced (normal for a bootimage build)."
+          fi
+
+          # ---- Raw image --------------------------------------------------------
+          imgs=("${TARGET_OUT}"/OrangeFox-*.img)
+          if [ "${#imgs[@]}" -gt 0 ]; then
+            cp -p "${imgs[0]}" "${ART_DIR}/"
+          elif [ -f "${TARGET_OUT}/recovery.img" ]; then
+            cp -p "${TARGET_OUT}/recovery.img" "${ART_DIR}/OrangeFox-miatoll-recovery-${{ steps.meta.outputs.build_date }}.img"
+          elif [ -f "${TARGET_OUT}/boot.img" ]; then
+            cp -p "${TARGET_OUT}/boot.img" "${ART_DIR}/OrangeFox-miatoll-boot-${{ steps.meta.outputs.build_date }}.img"
+          else
+            echo "::error::No OrangeFox-*.img, recovery.img or boot.img was produced."
+            exit 1
+          fi
+
+          cd "${ART_DIR}"
+          sha256sum ./*.zip ./*.img 2>/dev/null > SHA256SUMS.txt || true
+          for f in *.zip *.img; do
+            [ -f "${f}" ] || continue
+            sha256sum "${f}" > "${f}.sha256"
+          done
+          cat SHA256SUMS.txt
+
+          ZIP_NAME="$(ls -1 ./*.zip 2>/dev/null | head -n1 || true)"; ZIP_NAME="${ZIP_NAME##*/}"
+          IMG_NAME="$(ls -1 ./*.img 2>/dev/null | head -n1 || true)"; IMG_NAME="${IMG_NAME##*/}"
+          ZIP_SHA=""; IMG_SHA=""; ZIP_SIZE=""; IMG_SIZE=""; ZIP_BYTES=0
+          if [ -n "${ZIP_NAME}" ]; then
+            ZIP_SHA="$(sha256sum "${ZIP_NAME}" | awk '{print $1}')"
+            ZIP_SIZE="$(du -h "${ZIP_NAME}" | awk '{print $1}')"
+            ZIP_BYTES="$(stat -c%s "${ZIP_NAME}")"
+          fi
+          if [ -n "${IMG_NAME}" ]; then
+            IMG_SHA="$(sha256sum "${IMG_NAME}" | awk '{print $1}')"
+            IMG_SIZE="$(du -h "${IMG_NAME}" | awk '{print $1}')"
+          fi
+          ls -lh "${ART_DIR}"
+
+          {
+            echo "zip_name=${ZIP_NAME}"
+            echo "zip_sha256=${ZIP_SHA}"
+            echo "zip_size=${ZIP_SIZE}"
+            echo "zip_bytes=${ZIP_BYTES}"
+            echo "img_name=${IMG_NAME}"
+            echo "img_sha256=${IMG_SHA}"
+            echo "img_size=${IMG_SIZE}"
+            echo "release_tag=${{ steps.meta.outputs.tag }}"
+          } >> "${GITHUB_OUTPUT}"
+          {
+            echo "BUILD_ZIP_NAME=${ZIP_NAME}"
+            echo "BUILD_IMG_NAME=${IMG_NAME}"
+            echo "BUILD_ZIP_SHA=${ZIP_SHA}"
+            echo "BUILD_IMG_SHA=${IMG_SHA}"
+          } >> "${GITHUB_ENV}"
+
+          # ---- Release notes ---------------------------------------------------
+          if [ "${BUILD_TARGET:-recoveryimage}" = "bootimage" ]; then
+            FLASH_LINE="fastboot flash boot ${IMG_NAME}"
+            LAYOUT_NOTE="This build targets the **boot** slot. miatoll is dynamic A-only, so a \`boot\` flash replaces the ROM kernel until you re-flash your ROM's boot image. The \`recoveryimage\` target is the safer default."
+          else
+            FLASH_LINE="fastboot flash recovery ${IMG_NAME}"
+            LAYOUT_NOTE="The recovery lives in the dedicated **128 MB \`recovery\`** partition. miatoll is dynamic **A-only** — there is no A/B slot to switch. Do **not** flash the image to \`boot\` unless you know exactly why."
+          fi
+
+          NOTES="${GITHUB_WORKSPACE}/release-notes.md"
+          {
+            echo "# 🦊 OrangeFox Recovery — Xiaomi miatoll"
+            echo
+            echo "**OrangeFox ${FOX_RELEASE}** · \`fox_16.0\` (Android 16 · bp2a) · build \`${{ steps.meta.outputs.build_date }}\`"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| 📱 Device | Redmi Note 9S / 9 Pro / 9 Pro Max / POCO M2 Pro |"
+            echo "| 🏷️ Codename | \`${DEVICE_INPUT}\` — curtana · excalibur · joyeuse · gram |"
+            echo "| ⚙️ SoC | Qualcomm SM7125 Snapdragon 720G (atoll) · Adreno 618 |"
+            echo "| 🧠 RAM | 4 / 6 GB LPDDR4X |"
+            echo "| 💾 Storage | 64 / 128 GB UFS 2.1 + microSDXC |"
+            echo "| 🖥️ Display | 6.67″ IPS LCD · 1080×2400 · ~395 ppi · 60 Hz |"
+            echo "| 🔋 Battery | 5020 mAh Li-Po (non-removable) |"
+            echo "| 🗂️ Partitioning | Dynamic **A-only** · 128 MB recovery · boot header v2 |"
+            echo "| 🔐 Encryption | **FBEv2** — fscrypt v2 + metadata-encrypted /data |"
+            echo
+            echo "## ⚙️ Build information"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| OrangeFox base | \`${FOX_RELEASE}\` on \`${{ steps.meta.outputs.manifest_branch }}\` |"
+            echo "| Build type | \`${{ steps.meta.outputs.build_type }}\` |"
+            echo "| Make target | \`${BUILD_TARGET}\` |"
+            echo "| Lunch combo | \`${LUNCH_COMBO:-twrp_miatoll-bp2a-eng}\` |"
+            echo "| Device tree | \`${{ steps.meta.outputs.tree_branch }}\` @ \`${{ steps.meta.outputs.short_sha }}\` |"
+            echo "| Manifest trim | \`${{ steps.meta.outputs.trim }}\` |"
+            echo "| Built | ${{ steps.meta.outputs.build_date_human }} |"
+            echo "| Runner | \`${{ steps.meta.outputs.runner }}\` · ${{ steps.meta.outputs.swap_gb }} GB swap |"
+            echo "| Workflow run | [#${{ github.run_number }}](${{ steps.meta.outputs.run_url }}) |"
+            echo
+            echo "## 📦 Files & checksums"
+            echo
+            echo "| File | Size | SHA-256 |"
+            echo "|---|---|---|"
+            if [ -n "${ZIP_NAME}" ]; then echo "| \`${ZIP_NAME}\` | ${ZIP_SIZE} | \`${ZIP_SHA}\` |"; fi
+            echo "| \`${IMG_NAME}\` | ${IMG_SIZE} | \`${IMG_SHA}\` |"
+            echo
+            echo "Verify before flashing:"
+            echo
+            echo '```bash'
+            echo "sha256sum -c ${IMG_NAME}.sha256"
+            echo '```'
+            echo
+            echo "<details><summary><b>SHA256SUMS.txt</b></summary>"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+            echo
+            echo "</details>"
+            echo
+            echo "## 🚀 Installation"
+            echo
+            echo "**Prerequisites:** unlocked bootloader, working \`adb\`/\`fastboot\`, and a USB cable."
+            echo
+            echo "### Option A — fastboot (clean install, recommended)"
+            echo
+            echo '```bash'
+            echo "adb reboot bootloader"
+            echo "${FLASH_LINE}"
+            echo "fastboot reboot recovery"
+            echo '```'
+            echo
+            echo "> ${LAYOUT_NOTE}"
+            echo
+            echo "### Option B — flash the installer zip"
+            echo
+            echo '```bash'
+            echo "adb push ${ZIP_NAME:-OrangeFox-*.zip} /sdcard/"
+            echo "# Recovery → Install → select the zip → confirm"
+            echo '```'
+            echo
+            echo "### First boot checklist"
+            echo
+            echo "- [ ] Recovery boots to the OrangeFox splash"
+            echo "- [ ] Touch works across the full panel"
+            echo "- [ ] \`Mount\` shows internal storage (data/media)"
+            echo "- [ ] Decrypt /data with your current PIN/pattern (FBEv2)"
+            echo "- [ ] \`Backup → Boot\` completes to the internal or external SD"
+            echo
+            echo "## 🔎 Notes"
+            echo
+            echo "- Built from the official OrangeFox \`fox_16.0\` manifest; device tree pinned at"
+            echo "  \`${{ steps.meta.outputs.short_sha }}\`."
+            echo "- Run type: \`${{ inputs.run_type }}\`."
+            if [ "${{ steps.meta.outputs.build_type }}" = "Stable" ]; then
+              echo "- **Stable** build — tested by the maintainer for daily use."
+            else
+              echo "- **${{ steps.meta.outputs.build_type }}** community build — feature-complete but not"
+              echo "  release-tested. Keep a full backup, and report issues with the run link above."
+            fi
+            echo "- No warranty. Flashing is at your own risk."
+            echo
+            echo "---"
+            echo
+            echo "<sub>OrangeFox Recovery is licensed under **GPLv3**. Sources: the linked manifest,"
+            echo "the OrangeFox vendor/recovery trees and this device tree. Built automatically on"
+            echo "GitHub Actions.</sub>"
+          } > "${NOTES}"
+          echo "release notes: ${NOTES} ($(wc -l < "${NOTES}") lines)"
+
+      # =========================================================================
+      # SECTION F — ARTIFACT · RELEASE · TELEGRAM
+      # =========================================================================
+      - name: ⬆️ 13. Upload artifacts
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0     # the zip/img are already compressed
+
+      - name: 🚀 14. Publish GitHub release
+        id: release
+        if: success() && inputs.upload_release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.package.outputs.release_tag }}
+          name: 🦊 OrangeFox ${{ steps.meta.outputs.fox_release }} · miatoll · ${{ steps.meta.outputs.build_date }}
+          body_path: release-notes.md
+          target_commitish: ${{ github.sha }}
+          overwrite_files: true
+          fail_on_unmatched_files: false
+          draft: false
+          # Beta/Unofficial builds are community test builds: mark them as a
+          # pre-release so nobody mistakes them for a Stable release.
+          prerelease: ${{ inputs.fox_build_type != 'Stable' }}
+          make_latest: ${{ inputs.fox_build_type == 'Stable' && 'true' || 'false' }}
+          files: |
+            artifacts/*.zip
+            artifacts/*.img
+            artifacts/*.sha256
+            artifacts/SHA256SUMS.txt
+
+      - name: 📣 15. Send Telegram report
+        if: success() && inputs.send_telegram
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+          DEVICE_INPUT: ${{ inputs.device_codename }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "::notice::TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set — skipping Telegram."
+            exit 0
+          fi
+
+          API="https://api.telegram.org/bot${TG_TOKEN}"
+          START_EPOCH="$(cat "${RUNNER_TEMP}/build_start_epoch" 2>/dev/null || echo 0)"
+          NOW_EPOCH="$(date +%s)"
+          if [ "${START_EPOCH:-0}" -gt 0 ]; then
+            SECS=$((NOW_EPOCH - START_EPOCH)); DURATION="$((SECS / 60))m $((SECS % 60))s"
+          else
+            DURATION="n/a"
+          fi
+
+          # %0A is a newline for Telegram; --data-urlencode handles the rest.
+          M="<b>🦊 ORANGEFOX RECOVERY · BUILD COMPLETE</b>%0A"
+          M+="━━━━━━━━━━━━━━━━━━━━━━%0A%0A"
+          M+="<b>📱 Device</b>  Redmi Note 9S / 9 Pro / 9 Pro Max / POCO M2 Pro%0A"
+          M+="<b>🏷️ Codename</b>  <code>${DEVICE_INPUT}</code>%0A"
+          M+="<b>⚙️ Platform</b>  SM7125 Snapdragon 720G (atoll)%0A%0A"
+          M+="<b>🧩 Base</b>  OrangeFox <b>${FOX_RELEASE}</b> · <code>${{ steps.meta.outputs.manifest_branch }}</code> (Android 16)%0A"
+          if [ "${{ inputs.fox_build_type }}" = "Stable" ]; then
+            M+="<b>🏅 Channel</b>  <b>Stable</b>%0A"
+          else
+            M+="<b>🧪 Channel</b>  <b>${{ inputs.fox_build_type }}</b> — community test build%0A"
+          fi
+          M+="<b>🎛️ Target</b>  <code>${{ inputs.build_target }}</code> · <code>${{ steps.meta.outputs.build_type }}</code>%0A"
+          M+="<b>🌳 Tree</b>  <code>${{ steps.meta.outputs.tree_branch }}</code> @ <code>${{ steps.meta.outputs.short_sha }}</code>%0A"
+          M+="<b>🗜️ Trim</b>  <code>${{ steps.meta.outputs.trim }}</code>%0A"
+          M+="<b>⏱️ Built</b>  ${{ steps.meta.outputs.build_date_human }}%0A"
+          M+="<b>⌛ Duration</b>  ${DURATION}%0A"
+          M+="<b>🖥️ Runner</b>  <code>${{ steps.meta.outputs.runner }}</code> · ${{ steps.meta.outputs.swap_gb }} GB swap%0A%0A"
+          M+="<b>📦 ARTIFACTS</b>%0A"
+          if [ -n "${BUILD_ZIP_NAME:-}" ]; then
+            M+="• <code>${BUILD_ZIP_NAME}</code> · ${{ steps.package.outputs.zip_size }}%0A"
+            M+="<code>${BUILD_ZIP_SHA}</code>%0A"
+          fi
+          M+="• <code>${BUILD_IMG_NAME}</code> · ${{ steps.package.outputs.img_size }}%0A"
+          M+="<code>${BUILD_IMG_SHA}</code>%0A%0A"
+          if [ -n "${RELEASE_URL:-}" ]; then
+            M+="<b>⬇️ DOWNLOAD</b>  <a href=\"${RELEASE_URL}\">GitHub Release</a>%0A"
+          else
+            M+="<b>⬇️ DOWNLOAD</b>  <a href=\"${{ steps.meta.outputs.run_url }}\">Workflow artifacts</a>%0A"
+          fi
+          M+="<b>🔗 RUN</b>  <a href=\"${{ steps.meta.outputs.run_url }}\">#${{ github.run_number }}</a>%0A%0A"
+          M+="<b>🚀 FLASH</b>%0A"
+          if [ "${{ inputs.build_target }}" = "bootimage" ]; then
+            M+="<code>fastboot flash boot ${BUILD_IMG_NAME}</code>"
+          else
+            M+="<code>fastboot flash recovery ${BUILD_IMG_NAME}</code>"
+          fi
+
+          if curl -sS --max-time 60 --retry 3 --retry-delay 5 \
+               -X POST "${API}/sendMessage" \
+               -d "chat_id=${TG_CHAT_ID}" \
+               -d "parse_mode=HTML" \
+               -d "disable_web_page_preview=true" \
+               --data-urlencode "text=${M}" >/dev/null; then
+            echo "Telegram build report sent."
+          else
+            echo "::warning::Telegram report failed (non-fatal)."
+          fi
+
+      - name: 📤 16. Send zip to Telegram
+        if: success() && inputs.send_telegram && steps.package.outputs.zip_name != ''
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "::notice::Telegram secrets unset — skipping document upload."; exit 0
+          fi
+
+          API="https://api.telegram.org/bot${TG_TOKEN}"
+          FILE="${ART_DIR}/${BUILD_ZIP_NAME:-}"
+          LIMIT=52428800   # Bot API sendDocument ceiling: 50 MiB
+
+          if [ -z "${BUILD_ZIP_NAME:-}" ] || [ ! -f "${FILE}" ]; then
+            echo "::warning::No installer zip to upload."; exit 0
+          fi
+
+          SIZE="$(stat -c%s "${FILE}")"
+          if [ "${SIZE}" -gt "${LIMIT}" ]; then
+            echo "::notice::${BUILD_ZIP_NAME} is ${SIZE} B (> 50 MiB) — sending the release link instead."
+            L="<b>📦 ${BUILD_ZIP_NAME}</b> (${{ steps.package.outputs.zip_size }}) is larger than Telegram's 50 MiB limit."
+            if [ -n "${RELEASE_URL:-}" ]; then
+              L+=" Download it from the <a href=\"${RELEASE_URL}\">GitHub Release</a>."
+            else
+              L+=" Download it from the workflow artifacts: ${{ steps.meta.outputs.run_url }}"
+            fi
+            curl -sS --max-time 60 --retry 3 --retry-delay 5 \
+              -X POST "${API}/sendMessage" -d "chat_id=${TG_CHAT_ID}" -d "parse_mode=HTML" \
+              --data-urlencode "text=${L}" >/dev/null || true
+            exit 0
+          fi
+
+          CAPTION="$(printf '<b>🦊 OrangeFox %s — miatoll</b>\n<code>%s</code> · %s\nSHA-256: <code>%s</code>\nFlashing: <code>fastboot flash recovery</code>' \
+            "${FOX_RELEASE}" "${BUILD_ZIP_NAME}" "${{ steps.package.outputs.zip_size }}" "${BUILD_ZIP_SHA}")"
+
+          if curl -sS --max-time 300 --retry 2 --retry-delay 5 \
+               -X POST "${API}/sendDocument" \
+               -F "chat_id=${TG_CHAT_ID}" \
+               -F "parse_mode=HTML" \
+               -F "document=@${FILE}" \
+               -F "caption=${CAPTION}" >/dev/null; then
+            echo "Uploaded ${BUILD_ZIP_NAME} to Telegram."
+          else
+            echo "::warning::Telegram upload failed — the GitHub Release still carries the file."
+          fi
+
+      # =========================================================================
+      # SECTION G — FAILURE PATH & DIAGNOSTICS
+      # =========================================================================
+      - name: 🚨 17. Send failure alert
+        if: failure() && inputs.send_telegram
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "::notice::Telegram secrets unset — no failure alert."; exit 0
+          fi
+          [ -f "${GITHUB_WORKSPACE}/build.log" ] || { echo "No build.log to report."; exit 0; }
+
+          TAIL="$(tail -n 45 "${GITHUB_WORKSPACE}/build.log" \
+            | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
+            | tail -c 3000)"
+
+          RUN_LINK="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          M="<b>❌ ORANGEFOX BUILD FAILED</b>%0A"
+          M+="━━━━━━━━━━━━━━━━━━━━━━%0A%0A"
+          M+="<b>📱 Device</b>  <code>${{ inputs.device_codename }}</code>%0A"
+          M+="<b>🎛️ Target</b>  <code>${{ inputs.build_target }}</code> · <code>${{ inputs.fox_build_type }}</code>%0A"
+          M+="<b>🌳 Tree</b>  <code>${{ inputs.device_tree_branch }}</code>%0A"
+          M+="<b>🗜️ Trim</b>  <code>${{ inputs.trim_manifest }}</code>%0A"
+          M+="<b>🕒 When</b>  $(date -u '+%Y-%m-%d %H:%M UTC')%0A%0A"
+          M+="<b>📄 LOG TAIL</b>%0A<pre>${TAIL}</pre>%0A%0A"
+          M+="<b>🔗 RUN</b>  <a href=\"${RUN_LINK}\">#${{ github.run_number }}</a>"
+
+          curl -sS --max-time 60 --retry 3 --retry-delay 5 \
+            -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            -d "chat_id=${TG_CHAT_ID}" \
+            -d "parse_mode=HTML" \
+            -d "disable_web_page_preview=true" \
+            --data-urlencode "text=${M}" >/dev/null \
+            && echo "Failure alert sent." || echo "::warning::Could not deliver the failure alert."
+
+      - name: 📎 18. Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log-${{ inputs.device_codename }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build.log
+            build-resource-watch.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 📊 19. Runner summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## 🖥️ Runner health"
+            echo
+            echo '```'
+            df -h 2>/dev/null || true
+            echo
+            swapon --show 2>/dev/null || true
+            free -h 2>/dev/null || true
+            echo '```'
+            if [ -n "${SRC_DIR:-}" ] && [ -d "${SRC_DIR}" ]; then
+              echo
+              echo "## 🌳 Build tree"
+              echo
+              echo '```'
+              du -sh "${SRC_DIR}" 2>/dev/null || true
+              [ -d "${OUT_DIR:-}" ] && du -sh "${OUT_DIR}" 2>/dev/null || true
+              echo '```'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}" 2>/dev/null || true
+          df -h || true
+          free -h || true
