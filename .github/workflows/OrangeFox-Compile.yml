@@ -122,7 +122,9 @@ env:
   NEUTRON_DIR: /home/runner/neutron-clang
   KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
   # Source port applied on the Imperial-X base before its build.
-  TOUCHSCREEN_PORT_INSTALLER: ports/yuki-touchscreen/install.sh
+  # Reusable kernel builds run in the caller's repository. Check out the
+  # maintained port source separately when that caller is another repository.
+  TOUCHSCREEN_PORT_INSTALLER: ${{ github.repository == 'Nihal-live/OrangeFox-Action-Builder' && 'ports/yuki-touchscreen/install.sh' || 'yuki-touchscreen-port-source/ports/yuki-touchscreen/install.sh' }}
   # No extra ad-hoc patches: driver provenance and port are tracked under ports/.
   PATCH_DIR: ''
   # Was an input before; change to boot / vendorboot if needed
@@ -147,6 +149,17 @@ jobs:
     steps:
     - name: Checkout
       uses: actions/checkout@v4
+
+    - name: Checkout maintained Yuki FT8756 port source for external callers
+      if: github.repository != 'Nihal-live/OrangeFox-Action-Builder'
+      uses: actions/checkout@v4
+      with:
+        repository: Nihal-live/OrangeFox-Action-Builder
+        ref: main
+        path: yuki-touchscreen-port-source
+        sparse-checkout: ports/yuki-touchscreen
+        sparse-checkout-cone-mode: true
+        persist-credentials: false
 
     - name: Fast clean-up (parallel)
       run: |
