@@ -145,7 +145,7 @@ env:
   # ------------------------------------------------------------------
   # Keep kernel and recovery ccache in separate dirs/keys: their object sets
   # are unrelated, so sharing one cache would just thrash hit rates. Recovery
-  # ccache is conditional on disk headroom and capped at 1 GiB.
+  # Recovery ccache grows to the safe free-space budget after sync and swap.
   KERNEL_CCACHE_DIR: /home/runner/.ccache-kernel
 
 jobs:
@@ -905,7 +905,7 @@ jobs:
         if [ "$FREE_SOURCE_GB" -ge 12 ] && [ "$FREE_CACHE_GB" -ge 2 ]; then
           echo "restore=true" >> "${GITHUB_OUTPUT}"
           echo "use_ccache=true" >> "${GITHUB_OUTPUT}"
-          echo "Source disk=${FREE_SOURCE_GB} GiB; cache disk=${FREE_CACHE_GB} GiB; bounded 1 GiB cache restore allowed."
+          echo "Source disk=${FREE_SOURCE_GB} GiB; cache disk=${FREE_CACHE_GB} GiB; cached ccache restore allowed, with dynamic safe growth limit configured after restore."
         else
           echo "restore=false" >> "${GITHUB_OUTPUT}"
           echo "use_ccache=false" >> "${GITHUB_OUTPUT}"
@@ -948,12 +948,32 @@ jobs:
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
-        if [ "${{ steps.cache_budget.outputs.use_ccache }}" = true ]; then
-          mkdir -p "${RECOVERY_CCACHE_DIR}" "${RUNNER_TEMP}/recovery-ccache-tmp"
+        mkdir -p "${RECOVERY_CCACHE_DIR}"
+        FREE_GB="$(df -BG --output=avail "${FOX_DIR}" | tail -n1 | tr -dc '0-9')"
+        FREE_CACHE_GB="$(df -BG --output=avail "${RECOVERY_CCACHE_DIR}" | tail -n1 | tr -dc '0-9')"
+        SOURCE_FS="$(df --output=source "${FOX_DIR}" | tail -n1 | xargs)"
+        CACHE_FS="$(df --output=source "${RECOVERY_CCACHE_DIR}" | tail -n1 | xargs)"
+        FREE_GB="${FREE_GB:-0}"
+        FREE_CACHE_GB="${FREE_CACHE_GB:-0}"
+        REQUESTED_GB=15
+        BUILD_RESERVE_GB=9
+        SWAP_GB=$((FREE_GB - BUILD_RESERVE_GB))
+        [ "${SWAP_GB}" -ge 0 ] || SWAP_GB=0
+        [ "${SWAP_GB}" -le "${REQUESTED_GB}" ] || SWAP_GB="${REQUESTED_GB}"
+        if [ "${SOURCE_FS}" = "${CACHE_FS}" ]; then
+          CACHE_LIMIT_GB=$((FREE_CACHE_GB - SWAP_GB - BUILD_RESERVE_GB))
+          CACHE_BUDGET_NOTE="same filesystem; reserved ${SWAP_GB} GiB swap + ${BUILD_RESERVE_GB} GiB build space"
+        else
+          CACHE_LIMIT_GB=$((FREE_CACHE_GB - 2))
+          CACHE_BUDGET_NOTE="separate cache filesystem; reserved 2 GiB"
+        fi
+        [ "${CACHE_LIMIT_GB}" -ge 0 ] || CACHE_LIMIT_GB=0
+        if [ "${{ steps.cache_budget.outputs.use_ccache }}" = true ] && [ "${CACHE_LIMIT_GB}" -ge 1 ]; then
+          mkdir -p "${RUNNER_TEMP}/recovery-ccache-tmp"
           chmod 700 "${RECOVERY_CCACHE_DIR}" "${RUNNER_TEMP}/recovery-ccache-tmp"
           echo "CCACHE_TEMPDIR=${RUNNER_TEMP}/recovery-ccache-tmp" >> "${GITHUB_ENV}"
           ccache --set-config=cache_dir="${RECOVERY_CCACHE_DIR}"
-          ccache --set-config=max_size=1G
+          ccache --set-config=max_size="${CACHE_LIMIT_GB}G"
           ccache --set-config=compression=true
           ccache --set-config=sloppiness=include_file_mtime,time_macros
           ccache -z
@@ -965,19 +985,12 @@ jobs:
           echo "RECOVERY_USE_CCACHE=0" >> "${GITHUB_ENV}"
           echo "RECOVERY_CCACHE_READY=0" >> "${GITHUB_ENV}"
           echo "cache_ready=false" >> "${GITHUB_OUTPUT}"
+          echo "::warning::Skipping ccache: safe cache budget is ${CACHE_LIMIT_GB} GiB (${CACHE_BUDGET_NOTE})."
         fi
         SWAP_FILE="${RECOVERY_SWAP_FILE:-/swapfile}"
         sudo swapoff "${SWAP_FILE}" 2>/dev/null || true
         sudo rm -f "${SWAP_FILE}" 2>/dev/null || true
-        FREE_GB="$(df -BG --output=avail "${FOX_DIR}" | tail -n1 | tr -dc '0-9')"
-        FREE_GB="${FREE_GB:-0}"
-        REQUESTED_GB=15
-        # Preserve 8 GiB for output plus up to 1 GiB for ccache growth.
-        BUILD_RESERVE_GB=9
-        SWAP_GB=$((FREE_GB - BUILD_RESERVE_GB))
-        [ "${SWAP_GB}" -ge 0 ] || SWAP_GB=0
-        [ "${SWAP_GB}" -le "${REQUESTED_GB}" ] || SWAP_GB="${REQUESTED_GB}"
-        echo "Post-sync free=${FREE_GB} GiB; reserve=${BUILD_RESERVE_GB} GiB; recovery swap=${SWAP_GB} GiB; ccache cap=1 GiB."
+        echo "Post-sync source free=${FREE_GB} GiB; recovery swap=${SWAP_GB} GiB; ccache max=${CACHE_LIMIT_GB} GiB (${CACHE_BUDGET_NOTE})."
         if [ "${SWAP_GB}" -gt 0 ]; then
           sudo fallocate -l "${SWAP_GB}G" "${SWAP_FILE}" || \
             sudo dd if=/dev/zero of="${SWAP_FILE}" bs=1M count=$((SWAP_GB * 1024)) status=none
