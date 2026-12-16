@@ -1,4 +1,4 @@
-name: OrangeFox - Build (miatoll, schedutil + tuned deadline I/O)
+name: 🦊 OrangeFox Beta · miatoll · fox_16.0
 
 # Credits to:
 # https://github.com/TeamWin
@@ -31,19 +31,18 @@ on:
       MANIFEST_BRANCH:
         description: 'OrangeFox Manifest Branch'
         required: true
-        default: '12.1'
+        default: '16.0'
         type: choice
         options:
-        - 12.1
-        - 11.0
+        - 16.0
       DEVICE_TREE:
         description: 'OrangeFox Device Tree'
         required: true
-        default: 'https://gitlab.com/OrangeFox/device/miatoll.git'
+        default: 'https://github.com/One4Lots/device_xiaomi_miatoll.git'
       DEVICE_TREE_BRANCH:
         description: 'OrangeFox Device Tree Branch (verify in the "Check device tree branches" step log)'
         required: true
-        default: 'fox_12.1'
+        default: 'fox_16.0'
       DEVICE_PATH:
         description: 'Specify your Device Path'
         required: true
@@ -77,18 +76,31 @@ on:
         description: 'Folder in THIS repo copied over the device tree (same relative paths). Empty = none'
         required: false
         default: ''
+      FOX_BUILD_TYPE:
+        description: 'Build channel; Beta uses the newer fox_16.0 preview source'
+        required: true
+        default: 'Beta'
+        type: choice
+        options:
+        - Beta
+        - Unofficial
+        - Stable
       RELEASE:
         description: 'Also publish a GitHub Release (artifacts are always uploaded)'
         required: true
         default: false
         type: boolean
+      CACHE_RETRY_RUN_ID:
+        description: 'Cache-only repair: source run ID with a recovery-ccache artifact; skips all builds'
+        required: false
+        default: ''
 
   workflow_call:
     inputs:
       BUILD_MODE: { type: string, required: false, default: 'full' }
-      MANIFEST_BRANCH: { type: string, required: false, default: '12.1' }
-      DEVICE_TREE: { type: string, required: false, default: 'https://gitlab.com/OrangeFox/device/miatoll.git' }
-      DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_12.1' }
+      MANIFEST_BRANCH: { type: string, required: false, default: '16.0' }
+      DEVICE_TREE: { type: string, required: false, default: 'https://github.com/One4Lots/device_xiaomi_miatoll.git' }
+      DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_16.0' }
       DEVICE_PATH: { type: string, required: false, default: 'device/xiaomi/miatoll' }
       DEVICE_NAME: { type: string, required: false, default: 'miatoll' }
       KERNEL_REPO: { type: string, required: false, default: 'https://github.com/Nihal-live/Erabous_Kernel.git' }
@@ -96,7 +108,9 @@ on:
       KERNEL_ZIP: { type: string, required: false, default: '' }
       KERNEL_VARIANT: { type: string, required: false, default: 'both' }
       OVERRIDE_DIR: { type: string, required: false, default: '' }
+      FOX_BUILD_TYPE: { type: string, required: false, default: 'Beta' }
       RELEASE: { type: boolean, required: false, default: false }
+      CACHE_RETRY_RUN_ID: { type: string, required: false, default: '' }
 
 concurrency:
   group: orangefox-build-${{ github.ref }}
@@ -109,6 +123,7 @@ defaults:
 
 env:
   FOX_DIR: ${{ github.workspace }}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+  FOX_BUILD_TYPE: ${{ inputs.FOX_BUILD_TYPE }}
   FIX_SHA: fd98f33a722bd0bd52034f170bb91e2862654d6b
   FIX_REMOTE: https://gitlab.com/OrangeFox/bootable/Recovery.git
   # ---------------- kernel build settings (edit here) ----------------
@@ -122,46 +137,31 @@ env:
   NEUTRON_DIR: /home/runner/neutron-clang
   KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
   # Source port applied on the Imperial-X base before its build.
-  # Reusable kernel builds run in the caller's repository. Check out the
-  # maintained port source separately when that caller is another repository.
-  TOUCHSCREEN_PORT_INSTALLER: ${{ github.repository == 'Nihal-live/OrangeFox-Action-Builder' && 'ports/yuki-touchscreen/install.sh' || 'yuki-touchscreen-port-source/ports/yuki-touchscreen/install.sh' }}
+  TOUCHSCREEN_PORT_INSTALLER: ports/yuki-touchscreen/install.sh
   # No extra ad-hoc patches: driver provenance and port are tracked under ports/.
   PATCH_DIR: ''
   # Was an input before; change to boot / vendorboot if needed
   BUILD_TARGET: recovery
   # ------------------------------------------------------------------
-  # ccache dirs, pinned explicitly (no "~") so every step, and the
-  # cache restore/save actions, all agree on the exact same path.
-  # Kernel and recovery get separate dirs/keys: their object sets are
-  # unrelated, so sharing one 5G cache would just thrash hit rates.
-  CCACHE_DIR: /home/runner/.ccache
+  # Keep kernel and recovery ccache in separate dirs/keys: their object sets
+  # are unrelated, so sharing one cache would just thrash hit rates. Recovery
+  # ccache is conditional on disk headroom and capped at 1 GiB.
   KERNEL_CCACHE_DIR: /home/runner/.ccache-kernel
 
 jobs:
   kernel:
-    name: 🧩 Build miatoll kernel by ${{ github.actor }}
-    if: inputs.BUILD_MODE != 'recovery-only'
+    name: 🧩 Kernel · Erabous + Yuki FT8756 · miatoll · ${{ github.actor }}
+    if: inputs.BUILD_MODE != 'recovery-only' && inputs.CACHE_RETRY_RUN_ID == ''
     # Neutron Clang 24 requires GLIBC 2.38; Ubuntu 22.04 ships older GLIBC.
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
       contents: read
     steps:
-    - name: Checkout
+    - name: 📥 Checkout
       uses: actions/checkout@v4
 
-    - name: Checkout maintained Yuki FT8756 port source for external callers
-      if: github.repository != 'Nihal-live/OrangeFox-Action-Builder'
-      uses: actions/checkout@v4
-      with:
-        repository: Nihal-live/OrangeFox-Action-Builder
-        ref: main
-        path: yuki-touchscreen-port-source
-        sparse-checkout: ports/yuki-touchscreen
-        sparse-checkout-cone-mode: true
-        persist-credentials: false
-
-    - name: Fast clean-up (parallel)
+    - name: 🧹 Fast clean-up (parallel)
       run: |
         # The Android source sync left only 8.5 GiB free at recovery build
         # start. Remove disposable preinstalled toolchains and caches first.
@@ -177,12 +177,12 @@ jobs:
         df -h /
         free -h
 
-    - name: Swap Space
+    - name: 💾 Swap Space
       uses: pierotofy/set-swap-space@master
       with:
         swap-size-gb: 12
 
-    - name: Disk and memory
+    - name: 📊 Disk and memory
       run: |
         df -h
         free -h
@@ -192,7 +192,7 @@ jobs:
     # Kernel: clone KERNEL_REPO @ KERNEL_BRANCH, apply PATCH_DIR/*.patch,
     # build Image.gz-dtb.  Runs for BUILD_MODE = full | kernel-only.
     # ------------------------------------------------------------------
-    - name: Restore kernel ccache
+    - name: ♻️ Restore kernel ccache
       if: inputs.BUILD_MODE != 'recovery-only'
       uses: actions/cache/restore@v4
       with:
@@ -201,14 +201,14 @@ jobs:
         restore-keys: |
           kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-
 
-    - name: Restore Erabous Neutron Clang cache
+    - name: ♻️ Restore Erabous Neutron Clang cache
       if: inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
       uses: actions/cache/restore@v4
       with:
         path: /home/runner/neutron-clang
         key: neutron-clang-${{ runner.os }}-06092026
 
-    - name: Build kernel (clone + patches + Image.gz-dtb)
+    - name: 🔨 Build kernel (clone + patches + Image.gz-dtb)
       if: inputs.BUILD_MODE != 'recovery-only'
       run: |
         set -Eeuo pipefail
@@ -582,20 +582,20 @@ jobs:
         rm -rf "${GITHUB_WORKSPACE}/kernel_src"
         df -h "${GITHUB_WORKSPACE}"
 
-    - name: Save Erabous Neutron Clang cache
+    - name: 💾 Save Erabous Neutron Clang cache
       if: success() && inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
       uses: actions/cache/save@v4
       with:
         path: /home/runner/neutron-clang
         key: neutron-clang-${{ runner.os }}-06092026
 
-    - name: Free kernel-only Neutron toolchain space
+    - name: 🧹 Free kernel-only Neutron toolchain space
       if: always() && inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
       run: |
         rm -rf "$NEUTRON_DIR"
         df -h "$GITHUB_WORKSPACE"
 
-    - name: Ensure kernel ccache dir exists
+    - name: 📁 Ensure kernel ccache dir exists
       # Belt-and-suspenders: guarantee the path exists even if the build
       # step died before ccache itself ever created it, so the cache/save
       # action below never hits a "path does not exist" validation failure
@@ -603,18 +603,18 @@ jobs:
       if: always() && inputs.BUILD_MODE != 'recovery-only'
       run: mkdir -p "$KERNEL_CCACHE_DIR"
 
-    - name: Save kernel ccache
+    - name: 💾 Save kernel ccache
       if: always() && inputs.BUILD_MODE != 'recovery-only'
       uses: actions/cache/save@v4
       with:
         path: /home/runner/.ccache-kernel
         key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
 
-    - name: Kernel ccache stats
+    - name: 📊 Kernel ccache stats
       if: always() && inputs.BUILD_MODE != 'recovery-only'
       run: CCACHE_DIR="$KERNEL_CCACHE_DIR" ccache -s
 
-    - name: Upload kernel failure diagnostics
+    - name: 🚨 Upload kernel failure diagnostics
       if: failure() && inputs.BUILD_MODE != 'recovery-only'
       uses: actions/upload-artifact@v4
       with:
@@ -623,7 +623,7 @@ jobs:
           kernel_build.log
         if-no-files-found: warn
 
-    - name: Upload kernel outputs for recovery job
+    - name: 📦 Upload kernel outputs for recovery job
       if: success()
       uses: actions/upload-artifact@v4
       with:
@@ -636,28 +636,34 @@ jobs:
         retention-days: 1
 
   recovery:
-    name: 🦊 Build OrangeFox recovery by ${{ github.actor }}
+    name: 🦊 Recovery · fox_${{ inputs.MANIFEST_BRANCH }} · ${{ inputs.DEVICE_NAME }} · ${{ github.actor }}
     needs: kernel
-    if: ${{ always() && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
-    runs-on: ubuntu-22.04
+    outputs:
+      recovery_ccache_ready: ${{ steps.recovery_cache_config.outputs.cache_ready }}
+      recovery_ccache_artifact: ${{ steps.upload_recovery_ccache.outcome }}
+    if: ${{ always() && inputs.CACHE_RETRY_RUN_ID == '' && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RECOVERY_CCACHE_DIR: /home/runner/.ccache-recovery
+      CCACHE_RELEASE_TAG: recovery-ccache-backup-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}
     permissions:
       contents: write
     steps:
-    - name: Checkout
+    - name: 📥 Checkout
       uses: actions/checkout@v4
 
     # Reference: carlodandan/OrangeFox-Action-Builder uses slimhub_actions
     # before its Android build. Pin the cleaner and retain host compilers,
     # Java, Git, and Node needed by the build and GitHub Actions.
-    - name: Slim hosted Ubuntu runner
+    - name: 🧹 Slim hosted Ubuntu runner
       uses: rokibhasansagar/slimhub_actions@c2a6e4317d3de2b623ac7395b05e9d2149e8289b
       with:
         retain: "java_tools,compiler_all,vcs,nodejs_npm"
 
-    - name: Fast clean-up (parallel)
+    - name: 🧹 Fast clean-up (parallel)
       run: |
         # Keep only the Android build toolchain. Source sync already consumed
         # most of the 73 GiB runner disk in the previous attempt.
@@ -675,27 +681,20 @@ jobs:
         df -h /
         free -h
 
-    - name: Swap Space
-      uses: pierotofy/set-swap-space@master
-      with:
-        # Match the 12 GiB swap setting from the known-good build; the
-        # slim runner cleanup above reclaims space before creating swap.
-        swap-size-gb: 12
-
-    - name: Disk and memory
+    - name: 📊 Disk and memory
       run: |
         df -h
         free -h
         nproc
 
-    - name: Download freshly built kernel
+    - name: 📥 Download freshly built kernel
       if: inputs.BUILD_MODE == 'full'
       uses: actions/download-artifact@v4
       with:
         name: kernel-output-${{ github.run_id }}
         path: ${{ github.workspace }}
 
-    - name: Build Environment
+    - name: ⚙️ Build Environment
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
@@ -704,7 +703,7 @@ jobs:
         trap 'rc=$?; trap - ERR; echo "::error::Build Environment failed at line ${LINENO} (exit $rc)"; if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then { echo "### Build Environment failure"; echo "```text"; tail -n 100 "$LOG"; echo "```"; } >> "$GITHUB_STEP_SUMMARY"; fi; exit "$rc"' ERR
         echo "Preparing OrangeFox build dependencies"
         sudo apt-get update
-        sudo apt-get install -y aria2
+        sudo apt-get install -y aria2 ccache
         attempt=1
         while [ "$attempt" -le 3 ]; do
           echo "Cloning OrangeFox build scripts (attempt $attempt/3)"
@@ -728,7 +727,7 @@ jobs:
         sudo rm -rf /var/lib/apt/lists/*
         df -h /
 
-    - name: Check device tree branches
+    - name: 🔎 Check device tree branches
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -x
@@ -738,8 +737,8 @@ jobs:
           exit 1
         fi
 
-    - name: Set-up Manifest
-      if: (inputs.MANIFEST_BRANCH == '11.0' || inputs.MANIFEST_BRANCH == '12.1') && inputs.BUILD_MODE != 'kernel-only'
+    - name: 📋 Set-up Manifest
+      if: inputs.MANIFEST_BRANCH == '16.0' && inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -uo pipefail
         LOG="${GITHUB_WORKSPACE}/manifest_sync.log"
@@ -773,6 +772,14 @@ jobs:
           echo "Manifest sync attempt $attempt failed (exit $sync_rc); disk status:" | tee -a "$LOG"
           df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
           tail -n 60 "$LOG"
+          free_gib=$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -1 | tr -dc '0-9')
+          if grep -Eqi 'No space left on device|Errno 28|ENOSPC' "$LOG" || [ "${free_gib:-0}" -lt 2 ]; then
+            echo "::error::Disk exhausted during OrangeFox manifest sync (free=${free_gib:-unknown} GiB); stopping retries."
+            df -hT "${GITHUB_WORKSPACE}" | tee -a "$LOG" || true
+            df -ih "${GITHUB_WORKSPACE}" | tee -a "$LOG" || true
+            sudo du -xhd1 /opt /usr/local /home/runner "${FOX_DIR}" 2>/dev/null | sort -h | tail -40 || true
+            exit 1
+          fi
           if [ "$attempt" -lt 2 ]; then sleep 10; fi
         done
         if [ "$sync_rc" -ne 0 ]; then
@@ -785,7 +792,115 @@ jobs:
         echo "Manifest sync completed; disk after sync:" | tee -a "$LOG"
         df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
 
-    - name: Clone Device Tree
+    - name: 🧹 Reclaim manifest metadata before restoring recovery cache
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -Eeuo pipefail
+        # repo metadata is no longer needed by the build; reclaim it before
+        # restoring ccache or allocating disk-backed swap.
+        if [ -d "${FOX_DIR}/.repo" ]; then
+          du -sh "${FOX_DIR}/.repo" || true
+          rm -rf "${FOX_DIR}/.repo"
+        fi
+        df -h "${GITHUB_WORKSPACE}"
+
+    - name: 📊 Check disk budget for recovery cache restore
+      id: cache_budget
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        FREE_GB="$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -n1 | tr -dc '0-9')"
+        if [ "${FREE_GB:-0}" -ge 12 ]; then
+          echo "restore=true" >> "${GITHUB_OUTPUT}"
+          echo "use_ccache=true" >> "${GITHUB_OUTPUT}"
+          echo "${FREE_GB} GiB free; bounded 1 GiB cache restore allowed."
+        else
+          echo "restore=false" >> "${GITHUB_OUTPUT}"
+          echo "use_ccache=false" >> "${GITHUB_OUTPUT}"
+          echo "::warning::Only ${FREE_GB:-0} GiB free; skipping ccache to protect source and image space."
+        fi
+
+    - name: ♻️ Restore recovery ccache
+      id: restore_recovery_ccache
+      if: inputs.BUILD_MODE != 'kernel-only' && steps.cache_budget.outputs.restore == 'true'
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+        key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+        restore-keys: |
+          recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-
+
+    - name: 🗄️ Restore recovery ccache from Release backup on a cache miss
+      if: inputs.BUILD_MODE != 'kernel-only' && steps.cache_budget.outputs.restore == 'true' && (steps.restore_recovery_ccache.outcome == 'failure' || steps.restore_recovery_ccache.outputs.cache-hit == '')
+      continue-on-error: true
+      run: |
+        set -Eeuo pipefail
+        RELEASE_DIR="${RUNNER_TEMP}/ccache-release-backup"
+        mkdir -p "$RELEASE_DIR" "${RECOVERY_CCACHE_DIR}"
+        if ! gh release view "$CCACHE_RELEASE_TAG" >/dev/null 2>&1; then
+          echo "::notice::No repository Release ccache backup exists yet; starting with an empty cache."
+          exit 0
+        fi
+        gh release download "$CCACHE_RELEASE_TAG" \
+          --pattern recovery-ccache.tar \
+          --pattern recovery-ccache-source-run.txt \
+          --dir "$RELEASE_DIR"
+        BACKUP_RUN="$(cat "$RELEASE_DIR/recovery-ccache-source-run.txt")"
+        find "${RECOVERY_CCACHE_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+        tar -xf "$RELEASE_DIR/recovery-ccache.tar" -C "${RECOVERY_CCACHE_DIR}"
+        echo "Restored recovery ccache from Release fallback created by run ${BACKUP_RUN}."
+
+    - name: ⚙️ Configure recovery ccache and post-sync swap
+      id: recovery_cache_config
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -Eeuo pipefail
+        if [ "${{ steps.cache_budget.outputs.use_ccache }}" = true ]; then
+          mkdir -p "${RECOVERY_CCACHE_DIR}" "${RUNNER_TEMP}/recovery-ccache-tmp"
+          chmod 700 "${RECOVERY_CCACHE_DIR}" "${RUNNER_TEMP}/recovery-ccache-tmp"
+          echo "CCACHE_TEMPDIR=${RUNNER_TEMP}/recovery-ccache-tmp" >> "${GITHUB_ENV}"
+          ccache --set-config=cache_dir="${RECOVERY_CCACHE_DIR}"
+          ccache --set-config=max_size=1G
+          ccache --set-config=compression=true
+          ccache --set-config=sloppiness=include_file_mtime,time_macros
+          ccache -z
+          echo "RECOVERY_USE_CCACHE=1" >> "${GITHUB_ENV}"
+          echo "RECOVERY_CCACHE_READY=1" >> "${GITHUB_ENV}"
+          echo "cache_ready=true" >> "${GITHUB_OUTPUT}"
+        else
+          mkdir -p "${RECOVERY_CCACHE_DIR}"
+          echo "RECOVERY_USE_CCACHE=0" >> "${GITHUB_ENV}"
+          echo "RECOVERY_CCACHE_READY=0" >> "${GITHUB_ENV}"
+          echo "cache_ready=false" >> "${GITHUB_OUTPUT}"
+        fi
+        sudo swapoff /swapfile 2>/dev/null || true
+        sudo rm -f /swapfile 2>/dev/null || true
+        FREE_GB="$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -n1 | tr -dc '0-9')"
+        FREE_GB="${FREE_GB:-0}"
+        REQUESTED_GB=15
+        # Preserve 8 GiB for output plus up to 1 GiB for ccache growth.
+        BUILD_RESERVE_GB=9
+        SWAP_GB=$((FREE_GB - BUILD_RESERVE_GB))
+        [ "${SWAP_GB}" -ge 0 ] || SWAP_GB=0
+        [ "${SWAP_GB}" -le "${REQUESTED_GB}" ] || SWAP_GB="${REQUESTED_GB}"
+        echo "Post-sync free=${FREE_GB} GiB; reserve=${BUILD_RESERVE_GB} GiB; recovery swap=${SWAP_GB} GiB; ccache cap=1 GiB."
+        if [ "${SWAP_GB}" -gt 0 ]; then
+          sudo fallocate -l "${SWAP_GB}G" /swapfile || \
+            sudo dd if=/dev/zero of=/swapfile bs=1M count=$((SWAP_GB * 1024)) status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null
+          sudo swapon /swapfile
+          sudo sysctl -w vm.swappiness=10 >/dev/null
+          sudo sysctl -w vm.vfs_cache_pressure=50 >/dev/null
+        else
+          echo "::warning::No disk-backed swap fits; keeping free disk for the recovery image."
+        fi
+        echo "Recovery cache directory: ${RECOVERY_CCACHE_DIR}"
+        df -h "${GITHUB_WORKSPACE}"
+        free -h
+        swapon --show
+
+    - name: 🌳 Clone Device Tree
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         cd "${FOX_DIR}"
@@ -798,7 +913,7 @@ jobs:
     # full mode        -> freshly built kernel wins (KERNEL_ZIP ignored)
     # recovery-only    -> old behaviour: KERNEL_ZIP / OVERRIDE_DIR
     # ------------------------------------------------------------------
-    - name: Inject kernel (fresh or KERNEL_ZIP) / override files
+    - name: 🧩 Inject kernel (fresh or KERNEL_ZIP) / override files
       if: inputs.BUILD_MODE == 'full' || (inputs.BUILD_MODE == 'recovery-only' && (inputs.KERNEL_ZIP != '' || inputs.OVERRIDE_DIR != ''))
       env:
         KZIP: ${{ inputs.KERNEL_ZIP }}
@@ -891,7 +1006,7 @@ jobs:
         fi
         echo "== tree prebuilt after =="; find "$PRE" -maxdepth 2 -type f -exec sha256sum {} \; | cut -c1-16,65-
 
-    - name: Backport keyboard hardware-control fix (fd98f33a)
+    - name: 🔧 Backport keyboard hardware-control fix (fd98f33a)
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -x
@@ -954,7 +1069,7 @@ jobs:
         sed -n '/Page::SelectFocusedElement/,/^}/p' "$F" | head -80
         git --no-pager diff --stat || true
 
-    - name: Show kernel variant logic
+    - name: 🔎 Show kernel variant logic
       if: inputs.BUILD_MODE != 'kernel-only'
       continue-on-error: true
       run: |
@@ -962,28 +1077,7 @@ jobs:
         sed -n '55,125p' BoardConfig.mk
         grep -rIn -i "fbev2" --include=*.mk --include=*.sh --include=*.md . | head
 
-    - name: Restore ccache
-      if: inputs.BUILD_MODE != 'kernel-only'
-      uses: actions/cache/restore@v4
-      with:
-        path: /home/runner/.ccache
-        key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
-        restore-keys: |
-          ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-
-
-    - name: Setup ccache
-      if: inputs.BUILD_MODE != 'kernel-only'
-      run: |
-        sudo apt-get install -y ccache
-        mkdir -p "$CCACHE_DIR"
-        # Keep the restored cache from consuming scarce Android build space.
-        ccache --set-config=max_size=1G
-        ccache --set-config=compression=true
-        ccache --set-config=sloppiness=include_file_mtime,time_macros
-        ccache -c
-        ccache -z
-
-    - name: Diagnostics (product names, kernel, hardware-control flag)
+    - name: 🔎 Diagnostics (product names, kernel, hardware-control flag)
       if: inputs.BUILD_MODE != 'kernel-only'
       continue-on-error: true
       run: |
@@ -998,27 +1092,17 @@ jobs:
         echo "===== hardware control flags in tree ====="
         grep -rIn -i "HARDWARE_CONTROL" vendor/recovery bootable/recovery ${{ inputs.DEVICE_PATH }} 2>/dev/null | head -20 || true
 
-    - name: Recovery disk headroom
+    - name: 📊 Recovery disk and memory headroom
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
-        df -h /
+        df -h "${FOX_DIR}" || df -h /
         free -h
-        du -sh "${FOX_DIR}" "$CCACHE_DIR" 2>/dev/null || true
-        available_gib=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
+        available_gib=$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -1 | tr -dc '0-9')
         echo "Available workspace disk: ${available_gib} GiB"
-        # ccache is expendable if workspace headroom is tight: remove its
-        # restored contents below 8 GiB, then report the resulting free space.
-        if [ -z "$available_gib" ] || [ "$available_gib" -lt 8 ]; then
-          echo "::warning::Low disk headroom before Soong; clearing ccache to reclaim build space."
-          ccache -C || true
-          df -h /
-          available_gib=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
-          echo "Available workspace disk after ccache clear: ${available_gib} GiB"
-          sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -40 || true
-        fi
+        sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -40 || true
 
-    - name: Building OrangeFox
+    - name: 🦊 Building OrangeFox
       id: orangefox
       if: inputs.BUILD_MODE != 'kernel-only'
       # Defer failing the job until after diagnostics and log artifacts run.
@@ -1028,6 +1112,7 @@ jobs:
         set +e
         source build/envsetup.sh
         export ALLOW_MISSING_DEPENDENCIES=true
+        export FOX_BUILD_TYPE="${{ inputs.FOX_BUILD_TYPE }}"
         N="${{ inputs.DEVICE_NAME }}"
 
         # Record live disk and memory headroom while Soong/Ninja runs, so an
@@ -1045,57 +1130,52 @@ jobs:
         DISK_MONITOR_PID=$!
         trap 'kill "$DISK_MONITOR_PID" 2>/dev/null || true; wait "$DISK_MONITOR_PID" 2>/dev/null || true' EXIT
 
-        # Some runners hit a transient "Read-only file system" error from
-        # ccache mid-build (its tmp dir write fails even though df showed
-        # plenty of free space at job start -- a runner-VM disk hiccup, not
-        # anything our patches/tree did). That kills ninja outright even
-        # though the real fix -- just not using ccache -- is harmless for a
-        # recovery-only build this small. Retry once with ccache off if we
-        # see that exact signature; any other failure is reported as-is.
+        # Use the restored repo cache only when the post-sync disk budget
+        # approved it; retry without ccache only for a cache/filesystem error.
+        max_attempts=1
+        if [ "${RECOVERY_USE_CCACHE:-0}" = "1" ]; then max_attempts=2; fi
         attempt=1
-        max_attempts=2
-        use_ccache=1
         while [ "$attempt" -le "$max_attempts" ]; do
-          if [ "$use_ccache" = "1" ]; then
+          if [ "$attempt" -eq 1 ] && [ "${RECOVERY_USE_CCACHE:-0}" = "1" ]; then
             export USE_CCACHE=1
-            export CCACHE_EXEC=$(which ccache)
-            export CCACHE_DIR=$HOME/.ccache
-            echo "== build attempt $attempt (ccache on) =="
+            export CCACHE_DIR="${RECOVERY_CCACHE_DIR}"
+            export CCACHE_TEMPDIR="${RUNNER_TEMP}/recovery-ccache-tmp"
+            export CCACHE_EXEC="$(command -v ccache)"
+            echo "== recovery build attempt 1 (ccache on) =="
           else
             export USE_CCACHE=0
-            unset CCACHE_EXEC CCACHE_DIR
-            echo "== build attempt $attempt (ccache off) =="
+            unset CCACHE_DIR CCACHE_TEMPDIR CCACHE_EXEC
+            echo "== recovery build attempt ${attempt} (ccache off) =="
           fi
-
-          echo "=== attempt $attempt started $(date -Is); host=$(hostname); jobs=$(nproc) ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
+          echo "=== build started $(date -Is); host=$(hostname); jobs=2; FOX_BUILD_TYPE=${FOX_BUILD_TYPE} ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
           (
             set -e
             set -o pipefail
             lunch twrp_${N}-eng || lunch fox_${N}-eng
-            mka adbd ${BUILD_TARGET}image
+            mka -j2 adbd ${BUILD_TARGET}image
           ) 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
           RC=${PIPESTATUS[0]}
-          echo "=== attempt $attempt finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
-
+          echo "=== build attempt ${attempt} finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
           if [ "$RC" -eq 0 ]; then
-            echo "build succeeded on attempt $attempt"
+            echo "OrangeFox build succeeded"
             break
           fi
-          if [ "$attempt" -eq "$max_attempts" ]; then
-            echo "::error::build failed after $max_attempts attempt(s)"
-            exit "$RC"
-          fi
-          if grep -qE "ccache: error|Read-only file system" "${GITHUB_WORKSPACE}/build.log"; then
-            echo "::warning::ccache/filesystem hiccup detected mid-build, retrying once without ccache"
-            use_ccache=0
+          if [ "$attempt" -eq 1 ] && [ "${RECOVERY_USE_CCACHE:-0}" = "1" ] && grep -qE "ccache: error|Read-only file system" "${GITHUB_WORKSPACE}/build.log"; then
+            echo "::warning::ccache filesystem error; retrying once with ccache disabled."
+            # Keep the pre-existing cache entries; the retry disables ccache
+            # for compilation, but the separate job can still preserve this dir.
+            RECOVERY_USE_CCACHE=0
+            echo "RECOVERY_USE_CCACHE=0" >> "${GITHUB_ENV}"
+            attempt=2
           else
-            echo "::error::build failed for a reason unrelated to ccache, not retrying"
+            echo "::error::OrangeFox build failed (exit $RC)"
+            echo "ccache_used=${RECOVERY_USE_CCACHE:-0}" >> "${GITHUB_OUTPUT}"
             exit "$RC"
           fi
-          attempt=$((attempt+1))
         done
+        echo "ccache_used=${RECOVERY_USE_CCACHE:-0}" >> "${GITHUB_OUTPUT}"
 
-    - name: Recovery build failure diagnostics
+    - name: 🚨 Recovery build failure diagnostics
       if: steps.orangefox.outcome == 'failure' && inputs.BUILD_MODE != 'kernel-only'
       run: |
         echo '=== Recovery failure diagnostics ==='
@@ -1121,26 +1201,7 @@ jobs:
           tail -n 100 "$f" || true
         done
 
-    - name: Ensure ccache dir exists
-      # Same belt-and-suspenders as the kernel side: whatever happened
-      # during the build, make sure the path is there before the save
-      # action looks for it, so a mid-build hiccup can't turn into a
-      # "Path Validation Error... no cache is being saved" every run.
-      if: always() && inputs.BUILD_MODE != 'kernel-only'
-      run: mkdir -p "$CCACHE_DIR"
-
-    - name: Save ccache
-      if: always() && inputs.BUILD_MODE != 'kernel-only'
-      uses: actions/cache/save@v4
-      with:
-        path: /home/runner/.ccache
-        key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
-
-    - name: ccache stats
-      if: always() && inputs.BUILD_MODE != 'kernel-only'
-      run: ccache -s
-
-    - name: List outputs
+    - name: 📋 List outputs
       if: always() && inputs.BUILD_MODE != 'kernel-only'
       run: |
         OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
@@ -1151,7 +1212,67 @@ jobs:
           echo "No product output directory was created ($OUT)"
         fi
 
-    - name: Collect artifacts
+    - name: 📈 Recovery ccache stats
+      if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_CCACHE_READY == '1'
+      continue-on-error: true
+      run: CCACHE_DIR="${RECOVERY_CCACHE_DIR}" ccache -s
+
+    - name: 🩺 Diagnose recovery ccache before export
+      if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_CCACHE_READY == '1'
+      continue-on-error: true
+      run: |
+        set +e
+        echo "Recovery ccache diagnostics (run ${GITHUB_RUN_ID})"
+        echo "CCACHE_DIR=${RECOVERY_CCACHE_DIR}"
+        df -h "${GITHUB_WORKSPACE}"
+        if [ -d "${RECOVERY_CCACHE_DIR}" ]; then
+          du -sh "${RECOVERY_CCACHE_DIR}"
+          find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "ccache file count=" $1}'
+          find "${RECOVERY_CCACHE_DIR}" -type f -printf '%s\n' | awk '{total += $1} END {printf "ccache raw bytes=%d\n", total}'
+          ccache --set-config=cache_dir="${RECOVERY_CCACHE_DIR}" && ccache -s
+        else
+          echo "::error::RECOVERY_USE_CCACHE=1 but cache directory is missing."
+        fi
+        {
+          echo "### Recovery ccache diagnostics"
+          echo "- Enabled: \`${RECOVERY_USE_CCACHE:-0}\`"
+          echo "- Directory: \`${RECOVERY_CCACHE_DIR}\`"
+          du -sh "${RECOVERY_CCACHE_DIR}" 2>&1 || true
+          find "${RECOVERY_CCACHE_DIR}" -type f 2>/dev/null | wc -l | awk '{print "- Files: " $1}'
+          ccache --set-config=cache_dir="${RECOVERY_CCACHE_DIR}" && ccache -s 2>&1 || true
+        } >> "${GITHUB_STEP_SUMMARY}"
+
+    - name: 📦 Export recovery ccache for the separate cache job
+      id: upload_recovery_ccache
+      if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_CCACHE_READY == '1'
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: recovery-ccache-${{ github.run_id }}
+        path: ${{ env.RECOVERY_CCACHE_DIR }}/
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+
+    - name: 💾 Direct-save ccache if artifact export fails
+      id: direct_recovery_cache_save
+      if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_CCACHE_READY == '1' && steps.upload_recovery_ccache.outcome != 'success'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+        key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+
+    - name: 🗄️ Publish Release backup if direct cache save fails
+      if: always() && steps.direct_recovery_cache_save.outcome == 'failure'
+      env:
+        CCACHE_RELEASE_TAG: recovery-ccache-backup-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}
+        CACHE_SOURCE_RUN_ID: ${{ github.run_id }}
+        DEVICE_NAME: ${{ inputs.DEVICE_NAME }}
+        MANIFEST_BRANCH: ${{ inputs.MANIFEST_BRANCH }}
+      run: bash scripts/publish-recovery-ccache-release.sh
+
+    - name: 📦 Collect artifacts
       if: always()
       run: |
         {
@@ -1178,7 +1299,7 @@ jobs:
         (cd "${FOX_DIR}/bootable/recovery" && git --no-pager diff HEAD~1 -- gui/pages.cpp > "${GITHUB_WORKSPACE}/artifacts/pages.cpp.patch" 2>/dev/null) || true
         ls -la "${GITHUB_WORKSPACE}/artifacts"
 
-    - name: Upload artifacts
+    - name: 📤 Upload artifacts
       if: always()
       uses: actions/upload-artifact@v4
       with:
@@ -1186,13 +1307,13 @@ jobs:
         path: artifacts/
         if-no-files-found: warn
 
-    - name: Fail job after preserving recovery diagnostics
+    - name: ❌ Fail job after preserving recovery diagnostics
       if: steps.orangefox.outcome == 'failure'
       run: |
         echo "::error::OrangeFox build failed; see the uploaded recovery build logs/artifacts and diagnostics above."
         exit 1
 
-    - name: Set Release Properties
+    - name: 🏷️ Set Release Properties
       if: success() && inputs.RELEASE && inputs.BUILD_MODE != 'kernel-only'
       run: |
         echo "BUILD_DATE=$(TZ=Asia/Dhaka date +%Y%m%d)" >> $GITHUB_ENV
@@ -1200,7 +1321,7 @@ jobs:
         DEVICE_TREE_URL="${DEVICE_TREE_URL%.git}"
         echo "DEVICE_TREE_URL=${DEVICE_TREE_URL}" >> $GITHUB_ENV
 
-    - name: Upload to Release
+    - name: 🚀 Upload to Release
       if: success() && inputs.RELEASE && inputs.BUILD_MODE != 'kernel-only'
       uses: softprops/action-gh-release@v2
       with:
@@ -1214,3 +1335,202 @@ jobs:
           Build: fox_${{ inputs.MANIFEST_BRANCH }}
           Device: [Device Tree/Branch](${{ env.DEVICE_TREE_URL }}/tree/${{ inputs.DEVICE_TREE_BRANCH }})
           Commit: Most recent [commit](${{ env.DEVICE_TREE_URL }}/commit/${{ env.COMMIT_ID }}) during building.
+
+  save-recovery-cache:
+    name: 💾 Save recovery ccache · ${{ inputs.DEVICE_NAME }}
+    needs: recovery
+    if: ${{ always() && inputs.CACHE_RETRY_RUN_ID == '' && inputs.BUILD_MODE != 'kernel-only' && needs.recovery.outputs.recovery_ccache_ready == 'true' && needs.recovery.outputs.recovery_ccache_artifact == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RECOVERY_CCACHE_DIR: /home/runner/.ccache-recovery
+    steps:
+    - name: 📥 Checkout cache fallback helper
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: 📥 Download recovery ccache artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: recovery-ccache-${{ github.run_id }}
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+
+    - name: 🔎 Verify downloaded recovery ccache artifact
+      run: |
+        set -Eeuo pipefail
+        echo "Downloaded cache artifact for run ${GITHUB_RUN_ID}"
+        test -d "${RECOVERY_CCACHE_DIR}"
+        du -sh "${RECOVERY_CCACHE_DIR}"
+        find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "downloaded file count=" $1}'
+        find "${RECOVERY_CCACHE_DIR}" -type f -printf '%s\n' | awk '{total += $1} END {printf "downloaded raw bytes=%d\n", total}'
+        df -h "${GITHUB_WORKSPACE}"
+        {
+          echo "### Recovery ccache save-job input"
+          echo "- Run: \`${GITHUB_RUN_ID}\`"
+          echo "- Cache key: \`recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}\`"
+          du -sh "${RECOVERY_CCACHE_DIR}"
+          find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "- Files: " $1}'
+        } >> "${GITHUB_STEP_SUMMARY}"
+
+    - name: 💾 Save recovery ccache to Actions cache
+      id: save_recovery_ccache
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+        key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+
+    - name: 🗄️ Publish Release backup if Actions cache save fails
+      id: publish_release_backup
+      if: always() && steps.save_recovery_ccache.outcome == 'failure'
+      env:
+        CCACHE_RELEASE_TAG: recovery-ccache-backup-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}
+        CACHE_SOURCE_RUN_ID: ${{ github.run_id }}
+        DEVICE_NAME: ${{ inputs.DEVICE_NAME }}
+        MANIFEST_BRANCH: ${{ inputs.MANIFEST_BRANCH }}
+      run: bash scripts/publish-recovery-ccache-release.sh
+
+    - name: 🩺 Diagnose recovery cache save failure
+      if: steps.save_recovery_ccache.outcome == 'failure' && steps.publish_release_backup.outcome != 'success'
+      continue-on-error: true
+      run: |
+        echo "::error::Recovery ccache save job failed for key recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}."
+        echo "Artifact directory: ${RECOVERY_CCACHE_DIR}"
+        if [ -d "${RECOVERY_CCACHE_DIR}" ]; then
+          du -sh "${RECOVERY_CCACHE_DIR}" || true
+          find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "available files=" $1}'
+          find "${RECOVERY_CCACHE_DIR}" -maxdepth 3 -type f | head -40
+        else
+          echo "::error::The recovery ccache artifact was not downloaded to the expected path."
+        fi
+        df -h "${GITHUB_WORKSPACE}" || true
+        {
+          echo "### ❌ Recovery ccache save failure diagnosis"
+          echo "- Cache key: \`recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}\`"
+          echo "- Artifact directory exists: $([ -d "${RECOVERY_CCACHE_DIR}" ] && echo yes || echo no)"
+          du -sh "${RECOVERY_CCACHE_DIR}" 2>&1 || true
+          find "${RECOVERY_CCACHE_DIR}" -type f 2>/dev/null | wc -l | awk '{print "- Files present: " $1}'
+        } >> "${GITHUB_STEP_SUMMARY}"
+
+  repair-recovery-cache:
+    name: 🛠️ Cache-only repair · run ${{ inputs.CACHE_RETRY_RUN_ID }}
+    if: ${{ inputs.CACHE_RETRY_RUN_ID != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RECOVERY_CCACHE_DIR: /home/runner/.ccache-recovery
+      CCACHE_RELEASE_TAG: recovery-ccache-backup-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}
+    steps:
+    - name: 📥 Checkout cache fallback helper
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: 🔎 Validate source run ID
+      env:
+        SOURCE_RUN_ID: ${{ inputs.CACHE_RETRY_RUN_ID }}
+      run: |
+        if [[ ! "${SOURCE_RUN_ID}" =~ ^[0-9]+$ ]]; then
+          echo "::error::CACHE_RETRY_RUN_ID must be a numeric Actions run ID."
+          exit 1
+        fi
+
+    - name: 📥 Download preserved recovery ccache artifact
+      id: download_repair_artifact
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        name: recovery-ccache-${{ inputs.CACHE_RETRY_RUN_ID }}
+        run-id: ${{ inputs.CACHE_RETRY_RUN_ID }}
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+
+    - name: 🔎 Verify repair artifact contents
+      id: verify_repair_artifact
+      continue-on-error: true
+      run: |
+        set -Eeuo pipefail
+        test -d "${RECOVERY_CCACHE_DIR}"
+        test -n "$(find "${RECOVERY_CCACHE_DIR}" -type f -print -quit)" || {
+          echo "::error::The source artifact contains no recovery ccache files."
+          exit 1
+        }
+        du -sh "${RECOVERY_CCACHE_DIR}"
+        find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "recovered ccache file count=" $1}'
+        find "${RECOVERY_CCACHE_DIR}" -type f -printf '%s\n' | awk '{total += $1} END {printf "recovered ccache raw bytes=%d\n", total}'
+
+    - name: 🗄️ Restore ccache from the repository Release fallback
+      if: always() && (steps.download_repair_artifact.outcome != 'success' || steps.verify_repair_artifact.outcome != 'success')
+      env:
+        SOURCE_RUN_ID: ${{ inputs.CACHE_RETRY_RUN_ID }}
+      run: |
+        set -Eeuo pipefail
+        RELEASE_DIR="${RUNNER_TEMP}/ccache-release-backup"
+        mkdir -p "$RELEASE_DIR" "${RECOVERY_CCACHE_DIR}"
+        gh release download "$CCACHE_RELEASE_TAG" \
+          --pattern recovery-ccache.tar \
+          --pattern recovery-ccache-source-run.txt \
+          --dir "$RELEASE_DIR"
+        BACKUP_RUN="$(cat "$RELEASE_DIR/recovery-ccache-source-run.txt")"
+        if [ "$BACKUP_RUN" != "$SOURCE_RUN_ID" ]; then
+          echo "::error::Release backup is from run $BACKUP_RUN, not requested run $SOURCE_RUN_ID."
+          exit 1
+        fi
+        find "${RECOVERY_CCACHE_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+        tar -xf "$RELEASE_DIR/recovery-ccache.tar" -C "${RECOVERY_CCACHE_DIR}"
+        echo "Restored ccache from repository Release backup for run $SOURCE_RUN_ID."
+
+    - name: ✅ Validate recovery ccache for cache-only save
+      run: |
+        set -Eeuo pipefail
+        test -n "$(find "${RECOVERY_CCACHE_DIR}" -type f -print -quit)" || {
+          echo "::error::No recovery ccache files were recovered from artifact or Release backup."
+          exit 1
+        }
+        du -sh "${RECOVERY_CCACHE_DIR}"
+
+    - name: 💾 Save repaired recovery ccache to Actions cache
+      id: save_repaired_ccache
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+        key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-repair-${{ github.run_id }}
+
+    - name: 🗄️ Publish Release backup if cache-only save fails
+      id: publish_repair_release_backup
+      if: always() && steps.save_repaired_ccache.outcome == 'failure'
+      env:
+        CACHE_SOURCE_RUN_ID: ${{ inputs.CACHE_RETRY_RUN_ID }}
+        DEVICE_NAME: ${{ inputs.DEVICE_NAME }}
+        MANIFEST_BRANCH: ${{ inputs.MANIFEST_BRANCH }}
+      run: bash scripts/publish-recovery-ccache-release.sh
+
+    - name: ✅ Confirm repaired cache was saved
+      if: steps.save_repaired_ccache.outcome == 'success'
+      run: |
+        echo "Saved repaired recovery ccache from run ${{ inputs.CACHE_RETRY_RUN_ID }}."
+        echo "Cache key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-repair-${{ github.run_id }}"
+        {
+          echo "### ✅ Recovery ccache repair saved"
+          echo "- Source build run: \`${{ inputs.CACHE_RETRY_RUN_ID }}\`"
+          echo "- Cache key: \`recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-repair-${{ github.run_id }}\`"
+          du -sh "${RECOVERY_CCACHE_DIR}"
+        } >> "${GITHUB_STEP_SUMMARY}"
+
+    - name: 🩺 Diagnose cache-only repair failure
+      if: steps.save_repaired_ccache.outcome == 'failure' && steps.publish_repair_release_backup.outcome != 'success'
+      continue-on-error: true
+      run: |
+        echo "::error::Cache-only repair failed for source run ${{ inputs.CACHE_RETRY_RUN_ID }}."
+        echo "Check that the source run contains recovery-ccache-${{ inputs.CACHE_RETRY_RUN_ID }} and its one-day artifact retention has not expired."
+        du -sh "${RECOVERY_CCACHE_DIR}" 2>&1 || true
+        find "${RECOVERY_CCACHE_DIR}" -type f 2>/dev/null | wc -l | awk '{print "recovered files=" $1}'
