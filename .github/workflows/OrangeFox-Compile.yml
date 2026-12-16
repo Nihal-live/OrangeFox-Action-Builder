@@ -38,7 +38,7 @@ on:
       DEVICE_TREE:
         description: 'OrangeFox Device Tree'
         required: true
-        default: 'https://github.com/One4Lots/device_xiaomi_miatoll.git'
+        default: 'https://gitlab.com/OrangeFox/device/miatoll.git'
       DEVICE_TREE_BRANCH:
         description: 'OrangeFox Device Tree Branch (verify in the "Check device tree branches" step log)'
         required: true
@@ -99,7 +99,7 @@ on:
     inputs:
       BUILD_MODE: { type: string, required: false, default: 'full' }
       MANIFEST_BRANCH: { type: string, required: false, default: '16.0' }
-      DEVICE_TREE: { type: string, required: false, default: 'https://github.com/One4Lots/device_xiaomi_miatoll.git' }
+      DEVICE_TREE: { type: string, required: false, default: 'https://gitlab.com/OrangeFox/device/miatoll.git' }
       DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_16.0' }
       DEVICE_PATH: { type: string, required: false, default: 'device/xiaomi/miatoll' }
       DEVICE_NAME: { type: string, required: false, default: 'miatoll' }

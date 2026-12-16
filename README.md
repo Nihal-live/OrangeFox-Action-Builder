@@ -6,7 +6,7 @@ This repository uses Nihal-live's OrangeFox Builder and Yuki FT8756 touchscreen 
 
 1. Open **Actions → OrangeFox - Build → Run workflow**.
 2. Keep `BUILD_MODE` as `full` to build the Erabous + Yuki FT8756 kernel and recovery.
-3. The defaults use manifest version `16.0`, One4Lots' `fox_16.0` miatoll tree, `FOX_BUILD_TYPE=Beta`, and the Erabous kernel `main` branch.
+3. The defaults use manifest version `16.0`, the upstream OrangeFox miatoll device tree at `OrangeFox/device/miatoll` (`fox_16.0`), `FOX_BUILD_TYPE=Beta`, and the Erabous kernel `main` branch.
 4. The default `RELEASE` option is off. Workflow artifacts are uploaded after the build; turn it on only when a GitHub Release is intended.
 
 ## Resource safeguards
