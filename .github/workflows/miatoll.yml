@@ -76,20 +76,20 @@ on:
         required: true
         default: "https://github.com/Nihal-live/Ofox_Builder_miatoll.git"
       device_tree_branch:
-        description: "Device tree branch"
+        description: "Device tree mirror branch"
         type: string
         required: true
-        default: "dt-fox_16.0"
+        default: "dt-fox_12.1"
       device_codename:
         description: "Device codename (device/xiaomi/<codename>, out/target/product/<codename>)"
         type: string
         required: true
         default: "miatoll"
       manifest_branch:
-        description: "OrangeFox manifest branch"
+        description: "OrangeFox manifest branch; the remaining source is synced at build time"
         type: string
         required: true
-        default: "fox_16.0"
+        default: "12.1"
       build_target:
         description: "Make target — recoveryimage = 128 MB A-only recovery partition (recommended)"
         type: choice
@@ -99,15 +99,15 @@ on:
           - recoveryimage
           - bootimage
       lunch_variant:
-        description: "Board release config in the lunch combo (bp2a = Android 16)"
+        description: "Android release suffix (bp2a for Fox 16); leave blank for standard Fox 12.1 lunch choices"
         type: string
-        required: true
-        default: "bp2a"
+        required: false
+        default: ""
       trim_manifest:
-        description: "Manifest trimming level (aggressive default; see the Manifest profiles section in README.md)"
+        description: "Manifest trimming profile; none is recommended for R12.1"
         type: choice
         required: true
-        default: "aggressive"
+        default: "none"
         options:
           - none
           - reference-only
@@ -229,8 +229,21 @@ jobs:
           RUN_TYPE: ${{ inputs.run_type }}
           KERNEL_MODE: ${{ inputs.kernel_source_mode }}
           KERNEL_RUN_ID: ${{ inputs.kernel_run_id }}
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+          TREE_BRANCH: ${{ inputs.device_tree_branch }}
         run: |
           set -euo pipefail
+          if [[ "${MANIFEST_BRANCH}" == 12.1 && "${TREE_BRANCH}" != dt-fox_12.1 ]]; then
+            echo "::error::OrangeFox 12.1 source requires device-tree branch dt-fox_12.1."
+            exit 1
+          fi
+          if [[ "${MANIFEST_BRANCH}" == fox_16.0 && "${TREE_BRANCH}" != dt-fox_16.0 ]]; then
+            echo "::error::Fox 16.0 source requires device-tree branch dt-fox_16.0."
+            exit 1
+          fi
+          if [[ "${MANIFEST_BRANCH}" == 12.1 && "${TRIM_MANIFEST}" != none ]]; then
+            echo "::notice::Manifest trimming is Fox 16-only; the official R12.1 sync helper is used without local-manifest trimming."
+          fi
           if [[ "${KERNEL_MODE}" == previous-run && -z "${KERNEL_RUN_ID}" ]]; then
             echo "::error::kernel_source_mode=previous-run requires kernel_run_id."
             exit 1
@@ -348,8 +361,8 @@ jobs:
           echo "Free after cleanup → /: ${ROOT_FREE} GB | /mnt: ${MNT_FREE} GB (separate=${MNT_SEPARATE})"
           RECLAIMED_GB=$((ROOT_FREE - ROOT_FREE_BEFORE))
 
-          # ---- Layout budget. Measured reality: a trimmed fox_16.0 checkout
-          #      plus out/ for a recoveryimage build is ~60-65 GB. Runner root
+          # ---- Conservative layout budget for a recovery source checkout
+          #      plus out/; runner root
           #      disks vary (72 GB or 145 GB depending on the VM you land on),
           #      so NOTHING here is hardcoded to one size and nothing aborts on
           #      a healthy machine: we measure, adapt swap, warn, and continue.
@@ -389,7 +402,7 @@ jobs:
           # possibly finish. This threshold is deliberately conservative.
           FLOOR_GB=25
           if [ "${AVAIL_DISK_GB}" -lt "${FLOOR_GB}" ]; then
-            echo "::error::Only ${AVAIL_DISK_GB} GB free; a fox_16.0 checkout needs far more than ${FLOOR_GB} GB."
+            echo "::error::Only ${AVAIL_DISK_GB} GB free; the OrangeFox source checkout needs far more than ${FLOOR_GB} GB."
             echo "         Cleanup should reclaim 35-45 GB on ubuntu-24.04. Check 'reclaimed_gb' below."
             df -hT || true
             sudo du -xh --max-depth=2 / 2>/dev/null | sort -h | tail -n 15 || true
@@ -572,10 +585,11 @@ jobs:
           TAG="${SAFE_DEVICE}-${BUILD_DATE}-${SHORT_SHA}"
           ARTIFACT_NAME="orangefox-${SAFE_DEVICE}-${BUILD_DATE}"
 
-          # OrangeFox release string (e.g. R12.0), straight from the vendor tree.
+          # Read release metadata from the vendor branch matching this build.
+          if [[ "${MANIFEST_BRANCH}" == 12.1 ]]; then VENDOR_BRANCH=fox_12.1; else VENDOR_BRANCH=fox_16.0; fi
           set +o pipefail
           FOX_RELEASE="$(curl -sSL --max-time 20 \
-            https://gitlab.com/OrangeFox/vendor/recovery/-/raw/main/OrangeFox_vendor.sh 2>/dev/null \
+            "https://gitlab.com/OrangeFox/vendor/recovery/-/raw/${VENDOR_BRANCH}/OrangeFox_vendor.sh" 2>/dev/null \
             | sed -n 's/^export FOX_INTERNAL_RELEASE="\{0,1\}\([^"[:space:];]*\)"\{0,1\};*$/\1/p' | head -n1 || true)"
           set -o pipefail
           [ -n "${FOX_RELEASE}" ] || FOX_RELEASE="R12.x"
@@ -606,7 +620,7 @@ jobs:
           echo "OrangeFox ${FOX_RELEASE} · ${DEVICE_INPUT} · ${BUILD_DATE} · tag ${TAG}"
 
       # =========================================================================
-      # SECTION C — fox_16.0 MANIFEST (MINIMAL / TRIMMED), DEVICE TREE, LUNCH
+      # SECTION C — OrangeFox source sync (R12.1 helper or trimmed Fox 16), device tree, lunch
       # =========================================================================
       - name: 🔄 5. Sync OrangeFox source
         id: sync
@@ -728,11 +742,12 @@ jobs:
         id: verify
         env:
           DEVICE_INPUT: ${{ inputs.device_codename }}
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
         run: |
           set -euo pipefail
           cd "${SRC_DIR}"
 
-          # ---- Required projects: without these, mka cannot produce miatoll.
+          # ---- Required projects differ slightly between R12.1 and Fox 16.
           REQUIRED=(
             build/envsetup.sh
             build/make
@@ -741,13 +756,14 @@ jobs:
             vendor/recovery
             vendor/twrp/config/common.mk
             device/qcom/twrp-common
-            external/foxcli
-            external/rust/android-crates-io
             external/bash
             external/libncurses
-            external/ntfs-3g
-            prebuilts/tools-lineage
           )
+          if [[ "${MANIFEST_BRANCH}" == 12.1 ]]; then
+            REQUIRED+=(external/foxcli external/rust/android-crates-io prebuilts/tools-lineage platform/prebuilts/clang/host/linux-x86)
+          else
+            REQUIRED+=(external/foxcli external/rust/android-crates-io external/ntfs-3g prebuilts/tools-lineage)
+          fi
           MISSING=()
           for path in "${REQUIRED[@]}"; do
             [ -e "${path}" ] || MISSING+=("${path}")
@@ -995,6 +1011,7 @@ jobs:
         env:
           DEVICE_INPUT: ${{ inputs.device_codename }}
           LUNCH_VARIANT: ${{ inputs.lunch_variant }}
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
           BUILD_TYPE: ${{ inputs.fox_build_type }}
         run: |
           set -euo pipefail
@@ -1045,12 +1062,21 @@ jobs:
           for variant in eng userdebug user; do
             while IFS= read -r choice; do
               [ -n "${choice}" ] || continue
-              [[ "${choice}" == *-"${LUNCH_VARIANT}-${variant}" ]] && CANDIDATES+=("${choice}")
+              if [ -z "${LUNCH_VARIANT}" ]; then
+                [[ "${choice}" == "twrp_${DEVICE_INPUT}-${variant}" || "${choice}" == "fox_${DEVICE_INPUT}-${variant}" ]] && CANDIDATES+=("${choice}")
+              else
+                [[ "${choice}" == *-"${LUNCH_VARIANT}-${variant}" ]] && CANDIDATES+=("${choice}")
+              fi
             done <<< "${CHOICES}"
           done
           if [ "${#CANDIDATES[@]}" -eq 0 ]; then
-            echo "::warning::No declared lunch choice uses release '${LUNCH_VARIANT}'; trying the tree's standard twrp product."
-            CANDIDATES=("twrp_${DEVICE_INPUT}-${LUNCH_VARIANT}-eng")
+            if [ -z "${LUNCH_VARIANT}" ]; then
+              echo "::warning::No standard R12.1 lunch choice found; trying twrp_${DEVICE_INPUT}-eng."
+              CANDIDATES=("twrp_${DEVICE_INPUT}-eng")
+            else
+              echo "::warning::No declared lunch choice uses release '${LUNCH_VARIANT}'; trying the tree's standard product."
+              CANDIDATES=("twrp_${DEVICE_INPUT}-${LUNCH_VARIANT}-eng")
+            fi
           fi
 
           LUNCH_COMBO=""
@@ -1361,7 +1387,7 @@ jobs:
           {
             echo "# 🦊 OrangeFox Recovery — Xiaomi miatoll"
             echo
-            echo "**OrangeFox ${FOX_RELEASE}** · \`fox_16.0\` (Android 16 · bp2a) · build \`${{ steps.meta.outputs.build_date }}\`"
+            echo "**OrangeFox ${FOX_RELEASE}** · \`${{ inputs.manifest_branch }}\` · build \`${{ steps.meta.outputs.build_date }}\`"
             echo
             echo "| | |"
             echo "|---|---|"
@@ -1382,7 +1408,7 @@ jobs:
             echo "| OrangeFox base | \`${FOX_RELEASE}\` on \`${{ steps.meta.outputs.manifest_branch }}\` |"
             echo "| Build type | \`${{ steps.meta.outputs.build_type }}\` |"
             echo "| Make target | \`${BUILD_TARGET}\` |"
-            echo "| Lunch combo | \`${LUNCH_COMBO:-twrp_miatoll-bp2a-eng}\` |"
+            echo "| Lunch combo | \`${LUNCH_COMBO:-twrp_miatoll-eng}\` |"
             echo "| Device tree | \`${{ steps.meta.outputs.tree_branch }}\` @ \`${{ steps.meta.outputs.short_sha }}\` |"
             echo "| Manifest trim | \`${{ steps.meta.outputs.trim }}\` |"
             echo "| Built | ${{ steps.meta.outputs.build_date_human }} |"
@@ -1441,7 +1467,7 @@ jobs:
             echo
             echo "## 🔎 Notes"
             echo
-            echo "- Built from the official OrangeFox \`fox_16.0\` manifest; device tree pinned at"
+            echo "- Built from OrangeFox source version \`${{ inputs.manifest_branch }}\`; device tree pinned at"
             echo "  \`${{ steps.meta.outputs.short_sha }}\`."
             echo "- Run type: \`${{ inputs.run_type }}\`."
             if [ "${{ steps.meta.outputs.build_type }}" = "Stable" ]; then
@@ -1524,7 +1550,7 @@ jobs:
           M+="<b>📱 Device</b>  Redmi Note 9S / 9 Pro / 9 Pro Max / POCO M2 Pro%0A"
           M+="<b>🏷️ Codename</b>  <code>${DEVICE_INPUT}</code>%0A"
           M+="<b>⚙️ Platform</b>  SM7125 Snapdragon 720G (atoll)%0A%0A"
-          M+="<b>🧩 Base</b>  OrangeFox <b>${FOX_RELEASE}</b> · <code>${{ steps.meta.outputs.manifest_branch }}</code> (Android 16)%0A"
+          M+="<b>🧩 Base</b>  OrangeFox <b>${FOX_RELEASE}</b> · <code>${{ steps.meta.outputs.manifest_branch }}</code>%0A"
           if [ "${{ inputs.fox_build_type }}" = "Stable" ]; then
             M+="<b>🏅 Channel</b>  <b>Stable</b>%0A"
           else
