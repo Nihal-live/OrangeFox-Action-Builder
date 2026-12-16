@@ -633,6 +633,8 @@ jobs:
   recovery:
     name: 🦊 Recovery · fox_${{ inputs.MANIFEST_BRANCH }} · ${{ inputs.DEVICE_NAME }} · ${{ github.actor }}
     needs: kernel
+    outputs:
+      recovery_ccache_enabled: ${{ steps.orangefox.outputs.ccache_used }}
     if: ${{ always() && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -1127,13 +1129,16 @@ jobs:
           if [ "$attempt" -eq 1 ] && [ "${RECOVERY_USE_CCACHE:-0}" = "1" ] && grep -qE "ccache: error|Read-only file system" "${GITHUB_WORKSPACE}/build.log"; then
             echo "::warning::ccache filesystem error; retrying once with ccache disabled."
             ccache -C || true
+            RECOVERY_USE_CCACHE=0
             echo "RECOVERY_USE_CCACHE=0" >> "${GITHUB_ENV}"
             attempt=2
           else
             echo "::error::OrangeFox build failed (exit $RC)"
+            echo "ccache_used=${RECOVERY_USE_CCACHE:-0}" >> "${GITHUB_OUTPUT}"
             exit "$RC"
           fi
         done
+        echo "ccache_used=${RECOVERY_USE_CCACHE:-0}" >> "${GITHUB_OUTPUT}"
 
     - name: 🚨 Recovery build failure diagnostics
       if: steps.orangefox.outcome == 'failure' && inputs.BUILD_MODE != 'kernel-only'
@@ -1177,13 +1182,17 @@ jobs:
       continue-on-error: true
       run: CCACHE_DIR="${RECOVERY_CCACHE_DIR}" ccache -s
 
-    - name: 💾 Save recovery ccache
+    - name: 📦 Export recovery ccache for the separate cache job
+      id: upload_recovery_ccache
       if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_USE_CCACHE == '1'
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/upload-artifact@v4
       with:
-        path: ${{ env.RECOVERY_CCACHE_DIR }}
-        key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+        name: recovery-ccache-${{ github.run_id }}
+        path: ${{ env.RECOVERY_CCACHE_DIR }}/
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
 
     - name: 📦 Collect artifacts
       if: always()
@@ -1248,3 +1257,26 @@ jobs:
           Build: fox_${{ inputs.MANIFEST_BRANCH }}
           Device: [Device Tree/Branch](${{ env.DEVICE_TREE_URL }}/tree/${{ inputs.DEVICE_TREE_BRANCH }})
           Commit: Most recent [commit](${{ env.DEVICE_TREE_URL }}/commit/${{ env.COMMIT_ID }}) during building.
+
+  save-recovery-cache:
+    name: 💾 Save recovery ccache · ${{ inputs.DEVICE_NAME }}
+    needs: recovery
+    if: ${{ always() && inputs.BUILD_MODE != 'kernel-only' && needs.recovery.outputs.recovery_ccache_enabled == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RECOVERY_CCACHE_DIR: /home/runner/.ccache-recovery
+    steps:
+    - name: 📥 Download recovery ccache artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: recovery-ccache-${{ github.run_id }}
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+
+    - name: 💾 Save recovery ccache to Actions cache
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+        key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
