@@ -880,6 +880,34 @@ jobs:
         df -hT "${FOX_DIR}" | tee -a "${LOG}"
         fi
 
+    - name: 🩹 Keep F2FS fsck; remove debug-cache tracing
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -Eeuo pipefail
+        SRC="${FOX_DIR}/system/core/fs_mgr/fs_mgr.cpp"
+        [ -f "${SRC}" ] || { echo "::error::fs_mgr source not found: ${SRC}"; exit 1; }
+        python3 - "${SRC}" <<'PY'
+        from pathlib import Path
+        import sys
+
+        path = Path(sys.argv[1])
+        source = path.read_text()
+        flag = ', "--debug-cache"'
+        count = source.count(flag)
+        if count != 2:
+            raise SystemExit(f"Expected exactly two F2FS fsck debug-cache arguments, found {count}; refusing to patch")
+        patched = source.replace(flag, "")
+        if '"-a", "-c", "10000"' not in patched or '"-f", "-c", "10000"' not in patched:
+            raise SystemExit("F2FS fsck check/repair arguments changed unexpectedly; refusing to patch")
+        path.write_text(patched)
+        print("Removed only --debug-cache from both F2FS fsck invocations; -a/-f checks and -c 10000 remain enabled.")
+        PY
+        if grep -n -- '--debug-cache' "${SRC}"; then
+          echo "::error::debug-cache flag remains in fs_mgr source after patch"
+          exit 1
+        fi
+        grep -n -A2 -B1 'f2fs_fsck_argv\|F2FS_FSCK_BIN' "${SRC}" | head -30
+
     - name: 🧹 Reclaim manifest metadata before restoring recovery cache
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
