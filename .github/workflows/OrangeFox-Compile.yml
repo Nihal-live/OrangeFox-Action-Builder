@@ -640,6 +640,7 @@ jobs:
     needs: kernel
     outputs:
       recovery_ccache_ready: ${{ steps.recovery_cache_config.outputs.cache_ready }}
+      recovery_ccache_artifact: ${{ steps.upload_recovery_ccache.outcome }}
     if: ${{ always() && inputs.CACHE_RETRY_RUN_ID == '' && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -1230,6 +1231,13 @@ jobs:
         retention-days: 1
         compression-level: 0
 
+    - name: 💾 Direct-save ccache if artifact export fails
+      if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_CCACHE_READY == '1' && steps.upload_recovery_ccache.outcome != 'success'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+        key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+
     - name: 📦 Collect artifacts
       if: always()
       run: |
@@ -1297,7 +1305,7 @@ jobs:
   save-recovery-cache:
     name: 💾 Save recovery ccache · ${{ inputs.DEVICE_NAME }}
     needs: recovery
-    if: ${{ always() && inputs.CACHE_RETRY_RUN_ID == '' && inputs.BUILD_MODE != 'kernel-only' && needs.recovery.outputs.recovery_ccache_ready == 'true' }}
+    if: ${{ always() && inputs.CACHE_RETRY_RUN_ID == '' && inputs.BUILD_MODE != 'kernel-only' && needs.recovery.outputs.recovery_ccache_ready == 'true' && needs.recovery.outputs.recovery_ccache_artifact == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
