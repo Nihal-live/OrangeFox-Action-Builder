@@ -138,14 +138,14 @@ env:
   # Was an input before; change to boot / vendorboot if needed
   BUILD_TARGET: recovery
   # ------------------------------------------------------------------
-  # Kernel ccache path is explicit; recovery does not use ccache.
-  # Kernel and recovery get separate dirs/keys: their object sets are
-  # unrelated, so sharing one 5G cache would just thrash hit rates.
+  # Keep kernel and recovery ccache in separate dirs/keys: their object sets
+  # are unrelated, so sharing one cache would just thrash hit rates. Recovery
+  # ccache is conditional on disk headroom and capped at 1 GiB.
   KERNEL_CCACHE_DIR: /home/runner/.ccache-kernel
 
 jobs:
   kernel:
-    name: 🧩 Build miatoll kernel by ${{ github.actor }}
+    name: 🧩 Kernel · Erabous + Yuki FT8756 · miatoll · ${{ github.actor }}
     if: inputs.BUILD_MODE != 'recovery-only'
     # Neutron Clang 24 requires GLIBC 2.38; Ubuntu 22.04 ships older GLIBC.
     runs-on: ubuntu-24.04
@@ -631,7 +631,7 @@ jobs:
         retention-days: 1
 
   recovery:
-    name: 🦊 Build OrangeFox recovery by ${{ github.actor }}
+    name: 🦊 Recovery · fox_${{ inputs.MANIFEST_BRANCH }} · ${{ inputs.DEVICE_NAME }} · ${{ github.actor }}
     needs: kernel
     if: ${{ always() && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
     runs-on: ubuntu-24.04
@@ -684,7 +684,7 @@ jobs:
         name: kernel-output-${{ github.run_id }}
         path: ${{ github.workspace }}
 
-    - name: 🛠️ Build Environment
+    - name: ⚙️ Build Environment
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
@@ -717,7 +717,7 @@ jobs:
         sudo rm -rf /var/lib/apt/lists/*
         df -h /
 
-    - name: 🔍 Check device tree branches
+    - name: 🔎 Check device tree branches
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -x
@@ -794,7 +794,7 @@ jobs:
         fi
         df -h "${GITHUB_WORKSPACE}"
 
-    - name: 🔎 Check disk budget for recovery cache restore
+    - name: 📊 Check disk budget for recovery cache restore
       id: cache_budget
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
@@ -824,7 +824,9 @@ jobs:
       run: |
         set -Eeuo pipefail
         if [ "${{ steps.cache_budget.outputs.use_ccache }}" = true ]; then
-          mkdir -p "${RECOVERY_CCACHE_DIR}"
+          mkdir -p "${RECOVERY_CCACHE_DIR}" "${RUNNER_TEMP}/recovery-ccache-tmp"
+          chmod 700 "${RECOVERY_CCACHE_DIR}" "${RUNNER_TEMP}/recovery-ccache-tmp"
+          echo "CCACHE_TEMPDIR=${RUNNER_TEMP}/recovery-ccache-tmp" >> "${GITHUB_ENV}"
           ccache --set-config=cache_dir="${RECOVERY_CCACHE_DIR}"
           ccache --set-config=max_size=1G
           ccache --set-config=compression=true
@@ -968,7 +970,7 @@ jobs:
         fi
         echo "== tree prebuilt after =="; find "$PRE" -maxdepth 2 -type f -exec sha256sum {} \; | cut -c1-16,65-
 
-    - name: 🛠️ Backport keyboard hardware-control fix (fd98f33a)
+    - name: 🔧 Backport keyboard hardware-control fix (fd98f33a)
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -x
@@ -1031,7 +1033,7 @@ jobs:
         sed -n '/Page::SelectFocusedElement/,/^}/p' "$F" | head -80
         git --no-pager diff --stat || true
 
-    - name: 🔍 Show kernel variant logic
+    - name: 🔎 Show kernel variant logic
       if: inputs.BUILD_MODE != 'kernel-only'
       continue-on-error: true
       run: |
@@ -1039,7 +1041,7 @@ jobs:
         sed -n '55,125p' BoardConfig.mk
         grep -rIn -i "fbev2" --include=*.mk --include=*.sh --include=*.md . | head
 
-    - name: 🔍 Diagnostics (product names, kernel, hardware-control flag)
+    - name: 🔎 Diagnostics (product names, kernel, hardware-control flag)
       if: inputs.BUILD_MODE != 'kernel-only'
       continue-on-error: true
       run: |
@@ -1101,11 +1103,12 @@ jobs:
           if [ "$attempt" -eq 1 ] && [ "${RECOVERY_USE_CCACHE:-0}" = "1" ]; then
             export USE_CCACHE=1
             export CCACHE_DIR="${RECOVERY_CCACHE_DIR}"
+            export CCACHE_TEMPDIR="${RUNNER_TEMP}/recovery-ccache-tmp"
             export CCACHE_EXEC="$(command -v ccache)"
             echo "== recovery build attempt 1 (ccache on) =="
           else
             export USE_CCACHE=0
-            unset CCACHE_DIR CCACHE_EXEC
+            unset CCACHE_DIR CCACHE_TEMPDIR CCACHE_EXEC
             echo "== recovery build attempt ${attempt} (ccache off) =="
           fi
           echo "=== build started $(date -Is); host=$(hostname); jobs=2; FOX_BUILD_TYPE=${FOX_BUILD_TYPE} ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
