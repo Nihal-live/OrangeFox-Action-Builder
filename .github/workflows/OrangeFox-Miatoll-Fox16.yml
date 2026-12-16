@@ -134,7 +134,7 @@ permissions:
 
 concurrency:
   group: orangefox-miatoll-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 defaults:
   run:
