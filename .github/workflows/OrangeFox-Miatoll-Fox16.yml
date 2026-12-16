@@ -189,7 +189,7 @@ jobs:
       manifest_branch: ${{ steps.meta.outputs.manifest_branch }}
       build_type: ${{ steps.meta.outputs.build_type }}
       runner: ${{ steps.meta.outputs.runner }}
-      swap_gb: ${{ steps.meta.outputs.swap_gb }}
+      swap_gb: ${{ steps.recovery_swap.outputs.swap_gb }}
       trim: ${{ steps.meta.outputs.trim }}
       run_url: ${{ steps.meta.outputs.run_url }}
       zip_name: ${{ steps.package.outputs.zip_name }}
@@ -338,18 +338,9 @@ jobs:
             SWAP_FILE="/mnt/fox_swapfile"
           fi
 
-          # Swap competes with the tree for the same bytes. Size it from what is
-          # actually left, keep a 4 GB floor (the OOM guard is the whole point),
-          # and say exactly why it was cut.
-          SPARE_FOR_SWAP=$((AVAIL_DISK_GB - TREE_EST_GB - NEED_SLACK_GB))
-          if [ "${SPARE_FOR_SWAP}" -lt "${SWAP_SIZE_GB}" ]; then
-            NEW_SWAP="${SPARE_FOR_SWAP}"
-            [ "${NEW_SWAP}" -ge 4 ] || NEW_SWAP=4
-            echo "::warning::Free space cannot host a ${TREE_EST_GB} GB tree AND ${SWAP_SIZE_GB} GB of swap."
-            echo "::warning::Reducing swap ${SWAP_SIZE_GB} GB -> ${NEW_SWAP} GB."
-            SWAP_SIZE_GB="${NEW_SWAP}"
-          fi
-
+          # Do not allocate disk-backed swap before syncing the Android source.
+          # The source tree gets priority; swap is sized from genuine leftover
+          # space only after sync and .repo removal.
           # Only refuse to continue when the disk is so small the sync cannot
           # possibly finish. This threshold is deliberately conservative.
           FLOOR_GB=25
@@ -371,37 +362,14 @@ jobs:
           sudo mkdir -p "${SRC_BASE}/src" "${SRC_BASE}/out" "${SRC_BASE}/tmp"
           sudo chown -R "$(id -u):$(id -g)" "${SRC_BASE}"
 
-          # ---- 6. Swap: recreate at the requested size even if the image
-          #         ships a smaller file at the same path.
-          if swapon --show=NAME --raw --noheadings 2>/dev/null | grep -Fxq "${SWAP_FILE}"; then
-            sudo swapoff "${SWAP_FILE}"
-          fi
-          sudo rm -f "${SWAP_FILE}" 2>/dev/null || true
-          echo "Allocating ${SWAP_SIZE_GB} GB swap → ${SWAP_FILE}"
-          if ! sudo fallocate -l "${SWAP_SIZE_GB}G" "${SWAP_FILE}" 2>/dev/null; then
-            sudo dd if=/dev/zero of="${SWAP_FILE}" bs=1M count=$((SWAP_SIZE_GB * 1024)) status=none
-          fi
-          sudo chmod 600 "${SWAP_FILE}"
-          sudo mkswap "${SWAP_FILE}" >/dev/null
-          sudo swapon "${SWAP_FILE}"
+          # Keep all available disk for repo sync. Recovery swap is allocated
+          # only after the source checkout and removable .repo metadata are gone.
+          for old_swap in /swapfile /mnt/fox_swapfile; do
+            sudo swapoff "${old_swap}" 2>/dev/null || true
+            sudo rm -f "${old_swap}" 2>/dev/null || true
+          done
 
-          # Compiler-friendly VM tuning: keep page cache, swap only under real
-          # pressure, reclaim dentries/inodes less eagerly.
-          sudo sysctl -w vm.swappiness=10 >/dev/null
-          sudo sysctl -w vm.vfs_cache_pressure=50 >/dev/null
-          sudo sysctl -w vm.dirty_ratio=15 >/dev/null || true
-          sudo sysctl -w vm.dirty_background_ratio=5 >/dev/null || true
-          sudo sysctl -w vm.overcommit_memory=1 >/dev/null || true
-
-          # ---- 7. Verify before spending an hour: swap must really be there.
-          SWAP_TOTAL_KB="$(awk '/^SwapTotal:/{print $2}' /proc/meminfo)"
-          REQUIRED_KB=$((SWAP_SIZE_GB * 1024 * 1024 * 95 / 100))
-          if [ "${SWAP_TOTAL_KB:-0}" -lt "${REQUIRED_KB}" ]; then
-            echo "::error::Swap allocation failed: ${SWAP_TOTAL_KB} kB active, expected >= ${REQUIRED_KB} kB"
-            exit 1
-          fi
-
-          # ---- 8. Export the layout for every later step.
+          # ---- 6. Export the layout for every later step.
           ROOT_FREE_AFTER="$(free_gb /)"
           {
             echo "SRC_DIR=${SRC_BASE}/src"
@@ -409,6 +377,7 @@ jobs:
             echo "TMP_DIR=${SRC_BASE}/tmp"
             echo "TMPDIR=${SRC_BASE}/tmp"
             echo "REPO_BASE=${HOME}/.local/share/repo-launcher"
+            echo "SWAP_FILE=${SWAP_FILE}"
           } >> "${GITHUB_ENV}"
           {
             echo "src_dir=${SRC_BASE}/src"
@@ -558,7 +527,6 @@ jobs:
             echo "manifest_branch=${MANIFEST_BRANCH}"
             echo "build_type=${BUILD_TYPE}"
             echo "runner=${{ inputs.runner_label }}"
-            echo "swap_gb=${{ inputs.swap_size_gb }}"
             echo "trim=${TRIM_MANIFEST}"
             echo "run_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           } >> "${GITHUB_OUTPUT}"
@@ -662,7 +630,11 @@ jobs:
 
           # ---- repo sync. --fail-fast is intentional: a broken project must
           #      fail the job, not silently yield a partial tree.
-          JOBS="$(nproc --all)"; [ "${JOBS}" -ge 4 ] || JOBS=4
+          # Keep peak pack-file disk usage bounded: four concurrent project
+          # fetches can exhaust the standard hosted runner's root volume during
+          # this large Android manifest sync. Build parallelism is controlled
+          # separately by make_jobs after sync.
+          JOBS=2
           SYNCED=0
           for attempt in 1 2 3; do
             EXTRA=()
@@ -797,6 +769,43 @@ jobs:
           AFTER_FREE="$(df -BG --output=avail "${SRC_DIR}" | tail -n1 | tr -dc '0-9')"
           echo "Removed .repo (${BEFORE} MB) — free on build disk: ${AFTER_FREE} GB"
           df -h "${SRC_DIR}"
+
+      - name: 🧠 Allocate recovery swap only from post-sync free space
+        id: recovery_swap
+        env:
+          REQUESTED_SWAP_GB: ${{ inputs.swap_size_gb }}
+        run: |
+          set -euo pipefail
+          FREE_GB="$(df -BG --output=avail "${SRC_DIR}" | tail -n1 | tr -dc '0-9')"
+          REQUESTED="${REQUESTED_SWAP_GB:-15}"
+          [[ "${REQUESTED}" =~ ^[0-9]+$ ]] || REQUESTED=15
+          # Keep build-output and packaging headroom on the same volume.
+          BUILD_RESERVE_GB=8
+          AVAILABLE_FOR_SWAP=$((FREE_GB - BUILD_RESERVE_GB))
+          [ "${AVAILABLE_FOR_SWAP}" -ge 0 ] || AVAILABLE_FOR_SWAP=0
+          SWAP_GB="${REQUESTED}"
+          [ "${SWAP_GB}" -le "${AVAILABLE_FOR_SWAP}" ] || SWAP_GB="${AVAILABLE_FOR_SWAP}"
+          echo "Post-sync free: ${FREE_GB} GB; reserving ${BUILD_RESERVE_GB} GB for recovery output."
+          if [ "${SWAP_GB}" -le 0 ]; then
+            echo "::warning::No disk-backed swap allocated; all free space stays available for the recovery build."
+          else
+            echo "Allocating ${SWAP_GB} GB swap at ${SWAP_FILE} after source sync."
+            sudo fallocate -l "${SWAP_GB}G" "${SWAP_FILE}" || \
+              sudo dd if=/dev/zero of="${SWAP_FILE}" bs=1M count=$((SWAP_GB * 1024)) status=none
+            sudo chmod 600 "${SWAP_FILE}"
+            sudo mkswap "${SWAP_FILE}" >/dev/null
+            sudo swapon "${SWAP_FILE}"
+            sudo sysctl -w vm.swappiness=10 >/dev/null
+            sudo sysctl -w vm.vfs_cache_pressure=50 >/dev/null
+            sudo sysctl -w vm.overcommit_memory=1 >/dev/null || true
+          fi
+          echo "swap_gb=${SWAP_GB}" >> "${GITHUB_OUTPUT}"
+          echo "SWAP_SIZE_GB=${SWAP_GB}" >> "${GITHUB_ENV}"
+          echo "::group::Recovery build resources"
+          df -h "${SRC_DIR}"
+          free -h
+          swapon --show
+          echo "::endgroup::"
 
       - name: 🌳 Install the miatoll device tree into device/xiaomi/miatoll
         env:
@@ -1309,7 +1318,7 @@ jobs:
             echo "| Device tree | \`${{ steps.meta.outputs.tree_branch }}\` @ \`${{ steps.meta.outputs.short_sha }}\` — ${{ steps.meta.outputs.tree_subject }} |"
             echo "| Manifest trim | \`${{ steps.meta.outputs.trim }}\` |"
             echo "| Built | ${{ steps.meta.outputs.build_date_human }} |"
-            echo "| Runner | \`${{ steps.meta.outputs.runner }}\` · ${{ steps.meta.outputs.swap_gb }} GB swap |"
+            echo "| Runner | \`${{ steps.meta.outputs.runner }}\` · ${{ steps.recovery_swap.outputs.swap_gb }} GB swap |"
             echo "| Workflow run | [#${{ github.run_number }}](${{ steps.meta.outputs.run_url }}) |"
             echo
             echo "## 📦 Files & checksums"

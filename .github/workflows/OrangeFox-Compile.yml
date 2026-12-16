@@ -147,10 +147,10 @@ jobs:
     permissions:
       contents: read
     steps:
-    - name: Checkout
+    - name: 📥 Checkout
       uses: actions/checkout@v4
 
-    - name: Checkout maintained Yuki FT8756 port source for external callers
+    - name: 📥 Checkout maintained Yuki FT8756 port source for external callers
       if: github.repository != 'Nihal-live/OrangeFox-Action-Builder'
       uses: actions/checkout@v4
       with:
@@ -161,7 +161,7 @@ jobs:
         sparse-checkout-cone-mode: true
         persist-credentials: false
 
-    - name: Fast clean-up (parallel)
+    - name: 🧹 Fast clean-up (parallel)
       run: |
         # The Android source sync left only 8.5 GiB free at recovery build
         # start. Remove disposable preinstalled toolchains and caches first.
@@ -177,12 +177,12 @@ jobs:
         df -h /
         free -h
 
-    - name: Swap Space
+    - name: 💾 Swap Space
       uses: pierotofy/set-swap-space@master
       with:
         swap-size-gb: 12
 
-    - name: Disk and memory
+    - name: 📊 Disk and memory
       run: |
         df -h
         free -h
@@ -192,7 +192,7 @@ jobs:
     # Kernel: clone KERNEL_REPO @ KERNEL_BRANCH, apply PATCH_DIR/*.patch,
     # build Image.gz-dtb.  Runs for BUILD_MODE = full | kernel-only.
     # ------------------------------------------------------------------
-    - name: Restore kernel ccache
+    - name: ♻️ Restore kernel ccache
       if: inputs.BUILD_MODE != 'recovery-only'
       uses: actions/cache/restore@v4
       with:
@@ -201,14 +201,14 @@ jobs:
         restore-keys: |
           kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-
 
-    - name: Restore Erabous Neutron Clang cache
+    - name: ♻️ Restore Erabous Neutron Clang cache
       if: inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
       uses: actions/cache/restore@v4
       with:
         path: /home/runner/neutron-clang
         key: neutron-clang-${{ runner.os }}-06092026
 
-    - name: Build kernel (clone + patches + Image.gz-dtb)
+    - name: 🔨 Build kernel (clone + patches + Image.gz-dtb)
       if: inputs.BUILD_MODE != 'recovery-only'
       run: |
         set -Eeuo pipefail
@@ -582,20 +582,20 @@ jobs:
         rm -rf "${GITHUB_WORKSPACE}/kernel_src"
         df -h "${GITHUB_WORKSPACE}"
 
-    - name: Save Erabous Neutron Clang cache
+    - name: 💾 Save Erabous Neutron Clang cache
       if: success() && inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
       uses: actions/cache/save@v4
       with:
         path: /home/runner/neutron-clang
         key: neutron-clang-${{ runner.os }}-06092026
 
-    - name: Free kernel-only Neutron toolchain space
+    - name: 🧹 Free kernel-only Neutron toolchain space
       if: always() && inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
       run: |
         rm -rf "$NEUTRON_DIR"
         df -h "$GITHUB_WORKSPACE"
 
-    - name: Ensure kernel ccache dir exists
+    - name: 📁 Ensure kernel ccache dir exists
       # Belt-and-suspenders: guarantee the path exists even if the build
       # step died before ccache itself ever created it, so the cache/save
       # action below never hits a "path does not exist" validation failure
@@ -603,18 +603,18 @@ jobs:
       if: always() && inputs.BUILD_MODE != 'recovery-only'
       run: mkdir -p "$KERNEL_CCACHE_DIR"
 
-    - name: Save kernel ccache
+    - name: 💾 Save kernel ccache
       if: always() && inputs.BUILD_MODE != 'recovery-only'
       uses: actions/cache/save@v4
       with:
         path: /home/runner/.ccache-kernel
         key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
 
-    - name: Kernel ccache stats
+    - name: 📊 Kernel ccache stats
       if: always() && inputs.BUILD_MODE != 'recovery-only'
       run: CCACHE_DIR="$KERNEL_CCACHE_DIR" ccache -s
 
-    - name: Upload kernel failure diagnostics
+    - name: 🚨 Upload kernel failure diagnostics
       if: failure() && inputs.BUILD_MODE != 'recovery-only'
       uses: actions/upload-artifact@v4
       with:
@@ -623,7 +623,7 @@ jobs:
           kernel_build.log
         if-no-files-found: warn
 
-    - name: Upload kernel outputs for recovery job
+    - name: 📦 Upload kernel outputs for recovery job
       if: success()
       uses: actions/upload-artifact@v4
       with:
@@ -646,18 +646,18 @@ jobs:
     permissions:
       contents: write
     steps:
-    - name: Checkout
+    - name: 📥 Checkout
       uses: actions/checkout@v4
 
     # Reference: carlodandan/OrangeFox-Action-Builder uses slimhub_actions
     # before its Android build. Pin the cleaner and retain host compilers,
     # Java, Git, and Node needed by the build and GitHub Actions.
-    - name: Slim hosted Ubuntu runner
+    - name: 🧹 Slim hosted Ubuntu runner
       uses: rokibhasansagar/slimhub_actions@c2a6e4317d3de2b623ac7395b05e9d2149e8289b
       with:
         retain: "java_tools,compiler_all,vcs,nodejs_npm"
 
-    - name: Fast clean-up (parallel)
+    - name: 🧹 Fast clean-up (parallel)
       run: |
         # Keep only the Android build toolchain. Source sync already consumed
         # most of the 73 GiB runner disk in the previous attempt.
@@ -675,27 +675,27 @@ jobs:
         df -h /
         free -h
 
-    - name: Swap Space
+    - name: 💾 Swap Space
       uses: pierotofy/set-swap-space@master
       with:
         # Match the 12 GiB swap setting from the known-good build; the
         # slim runner cleanup above reclaims space before creating swap.
         swap-size-gb: 12
 
-    - name: Disk and memory
+    - name: 📊 Disk and memory
       run: |
         df -h
         free -h
         nproc
 
-    - name: Download freshly built kernel
+    - name: 📥 Download freshly built kernel
       if: inputs.BUILD_MODE == 'full'
       uses: actions/download-artifact@v4
       with:
         name: kernel-output-${{ github.run_id }}
         path: ${{ github.workspace }}
 
-    - name: Build Environment
+    - name: 🛠️ Build Environment
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
@@ -728,7 +728,7 @@ jobs:
         sudo rm -rf /var/lib/apt/lists/*
         df -h /
 
-    - name: Check device tree branches
+    - name: 🔍 Check device tree branches
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -x
@@ -738,7 +738,7 @@ jobs:
           exit 1
         fi
 
-    - name: Set-up Manifest
+    - name: 📋 Set-up Manifest
       if: (inputs.MANIFEST_BRANCH == '11.0' || inputs.MANIFEST_BRANCH == '12.1') && inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -uo pipefail
@@ -785,7 +785,7 @@ jobs:
         echo "Manifest sync completed; disk after sync:" | tee -a "$LOG"
         df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
 
-    - name: Clone Device Tree
+    - name: 🌳 Clone Device Tree
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         cd "${FOX_DIR}"
@@ -798,7 +798,7 @@ jobs:
     # full mode        -> freshly built kernel wins (KERNEL_ZIP ignored)
     # recovery-only    -> old behaviour: KERNEL_ZIP / OVERRIDE_DIR
     # ------------------------------------------------------------------
-    - name: Inject kernel (fresh or KERNEL_ZIP) / override files
+    - name: 🧩 Inject kernel (fresh or KERNEL_ZIP) / override files
       if: inputs.BUILD_MODE == 'full' || (inputs.BUILD_MODE == 'recovery-only' && (inputs.KERNEL_ZIP != '' || inputs.OVERRIDE_DIR != ''))
       env:
         KZIP: ${{ inputs.KERNEL_ZIP }}
@@ -891,7 +891,7 @@ jobs:
         fi
         echo "== tree prebuilt after =="; find "$PRE" -maxdepth 2 -type f -exec sha256sum {} \; | cut -c1-16,65-
 
-    - name: Backport keyboard hardware-control fix (fd98f33a)
+    - name: 🛠️ Backport keyboard hardware-control fix (fd98f33a)
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -x
@@ -954,7 +954,7 @@ jobs:
         sed -n '/Page::SelectFocusedElement/,/^}/p' "$F" | head -80
         git --no-pager diff --stat || true
 
-    - name: Show kernel variant logic
+    - name: 🔍 Show kernel variant logic
       if: inputs.BUILD_MODE != 'kernel-only'
       continue-on-error: true
       run: |
@@ -962,7 +962,7 @@ jobs:
         sed -n '55,125p' BoardConfig.mk
         grep -rIn -i "fbev2" --include=*.mk --include=*.sh --include=*.md . | head
 
-    - name: Restore ccache
+    - name: ♻️ Restore ccache
       if: inputs.BUILD_MODE != 'kernel-only'
       uses: actions/cache/restore@v4
       with:
@@ -971,7 +971,7 @@ jobs:
         restore-keys: |
           ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-
 
-    - name: Setup ccache
+    - name: ⚙️ Setup ccache
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         sudo apt-get install -y ccache
@@ -983,7 +983,7 @@ jobs:
         ccache -c
         ccache -z
 
-    - name: Diagnostics (product names, kernel, hardware-control flag)
+    - name: 🔍 Diagnostics (product names, kernel, hardware-control flag)
       if: inputs.BUILD_MODE != 'kernel-only'
       continue-on-error: true
       run: |
@@ -998,7 +998,7 @@ jobs:
         echo "===== hardware control flags in tree ====="
         grep -rIn -i "HARDWARE_CONTROL" vendor/recovery bootable/recovery ${{ inputs.DEVICE_PATH }} 2>/dev/null | head -20 || true
 
-    - name: Recovery disk headroom
+    - name: 💽 Recovery disk headroom
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
@@ -1018,7 +1018,7 @@ jobs:
           sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -40 || true
         fi
 
-    - name: Building OrangeFox
+    - name: 🦊 Building OrangeFox
       id: orangefox
       if: inputs.BUILD_MODE != 'kernel-only'
       # Defer failing the job until after diagnostics and log artifacts run.
@@ -1095,7 +1095,7 @@ jobs:
           attempt=$((attempt+1))
         done
 
-    - name: Recovery build failure diagnostics
+    - name: 🚨 Recovery build failure diagnostics
       if: steps.orangefox.outcome == 'failure' && inputs.BUILD_MODE != 'kernel-only'
       run: |
         echo '=== Recovery failure diagnostics ==='
@@ -1121,7 +1121,7 @@ jobs:
           tail -n 100 "$f" || true
         done
 
-    - name: Ensure ccache dir exists
+    - name: 📁 Ensure ccache dir exists
       # Same belt-and-suspenders as the kernel side: whatever happened
       # during the build, make sure the path is there before the save
       # action looks for it, so a mid-build hiccup can't turn into a
@@ -1129,18 +1129,18 @@ jobs:
       if: always() && inputs.BUILD_MODE != 'kernel-only'
       run: mkdir -p "$CCACHE_DIR"
 
-    - name: Save ccache
+    - name: 💾 Save ccache
       if: always() && inputs.BUILD_MODE != 'kernel-only'
       uses: actions/cache/save@v4
       with:
         path: /home/runner/.ccache
         key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
 
-    - name: ccache stats
+    - name: 📊 ccache stats
       if: always() && inputs.BUILD_MODE != 'kernel-only'
       run: ccache -s
 
-    - name: List outputs
+    - name: 📋 List outputs
       if: always() && inputs.BUILD_MODE != 'kernel-only'
       run: |
         OUT="${FOX_DIR}/out/target/product/${{ inputs.DEVICE_NAME }}"
@@ -1151,7 +1151,7 @@ jobs:
           echo "No product output directory was created ($OUT)"
         fi
 
-    - name: Collect artifacts
+    - name: 📦 Collect artifacts
       if: always()
       run: |
         {
@@ -1178,7 +1178,7 @@ jobs:
         (cd "${FOX_DIR}/bootable/recovery" && git --no-pager diff HEAD~1 -- gui/pages.cpp > "${GITHUB_WORKSPACE}/artifacts/pages.cpp.patch" 2>/dev/null) || true
         ls -la "${GITHUB_WORKSPACE}/artifacts"
 
-    - name: Upload artifacts
+    - name: 📤 Upload artifacts
       if: always()
       uses: actions/upload-artifact@v4
       with:
@@ -1186,13 +1186,13 @@ jobs:
         path: artifacts/
         if-no-files-found: warn
 
-    - name: Fail job after preserving recovery diagnostics
+    - name: ❌ Fail job after preserving recovery diagnostics
       if: steps.orangefox.outcome == 'failure'
       run: |
         echo "::error::OrangeFox build failed; see the uploaded recovery build logs/artifacts and diagnostics above."
         exit 1
 
-    - name: Set Release Properties
+    - name: 🏷️ Set Release Properties
       if: success() && inputs.RELEASE && inputs.BUILD_MODE != 'kernel-only'
       run: |
         echo "BUILD_DATE=$(TZ=Asia/Dhaka date +%Y%m%d)" >> $GITHUB_ENV
@@ -1200,7 +1200,7 @@ jobs:
         DEVICE_TREE_URL="${DEVICE_TREE_URL%.git}"
         echo "DEVICE_TREE_URL=${DEVICE_TREE_URL}" >> $GITHUB_ENV
 
-    - name: Upload to Release
+    - name: 🚀 Upload to Release
       if: success() && inputs.RELEASE && inputs.BUILD_MODE != 'kernel-only'
       uses: softprops/action-gh-release@v2
       with:
