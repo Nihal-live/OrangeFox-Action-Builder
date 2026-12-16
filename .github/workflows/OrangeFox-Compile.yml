@@ -896,6 +896,8 @@ jobs:
       id: cache_budget
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
+        # df errors when the cache path has not been created yet on a fresh runner.
+        mkdir -p "${RECOVERY_CCACHE_DIR}"
         FREE_SOURCE_GB="$(df -BG --output=avail "${FOX_DIR}" | tail -n1 | tr -dc '0-9')"
         FREE_CACHE_GB="$(df -BG --output=avail "${RECOVERY_CCACHE_DIR}" | tail -n1 | tr -dc '0-9')"
         FREE_SOURCE_GB="${FREE_SOURCE_GB:-0}"
