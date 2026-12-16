@@ -90,6 +90,10 @@ on:
         required: true
         default: false
         type: boolean
+      CACHE_RETRY_RUN_ID:
+        description: 'Cache-only repair: source run ID with a recovery-ccache artifact; skips all builds'
+        required: false
+        default: ''
 
   workflow_call:
     inputs:
@@ -106,6 +110,7 @@ on:
       OVERRIDE_DIR: { type: string, required: false, default: '' }
       FOX_BUILD_TYPE: { type: string, required: false, default: 'Beta' }
       RELEASE: { type: boolean, required: false, default: false }
+      CACHE_RETRY_RUN_ID: { type: string, required: false, default: '' }
 
 concurrency:
   group: orangefox-build-${{ github.ref }}
@@ -146,7 +151,7 @@ env:
 jobs:
   kernel:
     name: 🧩 Kernel · Erabous + Yuki FT8756 · miatoll · ${{ github.actor }}
-    if: inputs.BUILD_MODE != 'recovery-only'
+    if: inputs.BUILD_MODE != 'recovery-only' && inputs.CACHE_RETRY_RUN_ID == ''
     # Neutron Clang 24 requires GLIBC 2.38; Ubuntu 22.04 ships older GLIBC.
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -635,7 +640,7 @@ jobs:
     needs: kernel
     outputs:
       recovery_ccache_ready: ${{ steps.recovery_cache_config.outputs.cache_ready }}
-    if: ${{ always() && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
+    if: ${{ always() && inputs.CACHE_RETRY_RUN_ID == '' && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
@@ -1292,7 +1297,7 @@ jobs:
   save-recovery-cache:
     name: 💾 Save recovery ccache · ${{ inputs.DEVICE_NAME }}
     needs: recovery
-    if: ${{ always() && inputs.BUILD_MODE != 'kernel-only' && needs.recovery.outputs.recovery_ccache_ready == 'true' }}
+    if: ${{ always() && inputs.CACHE_RETRY_RUN_ID == '' && inputs.BUILD_MODE != 'kernel-only' && needs.recovery.outputs.recovery_ccache_ready == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -1351,3 +1356,69 @@ jobs:
           du -sh "${RECOVERY_CCACHE_DIR}" 2>&1 || true
           find "${RECOVERY_CCACHE_DIR}" -type f 2>/dev/null | wc -l | awk '{print "- Files present: " $1}'
         } >> "${GITHUB_STEP_SUMMARY}"
+
+  repair-recovery-cache:
+    name: 🛠️ Cache-only repair · run ${{ inputs.CACHE_RETRY_RUN_ID }}
+    if: ${{ inputs.CACHE_RETRY_RUN_ID != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RECOVERY_CCACHE_DIR: /home/runner/.ccache-recovery
+    steps:
+    - name: 🔎 Validate source run ID
+      env:
+        SOURCE_RUN_ID: ${{ inputs.CACHE_RETRY_RUN_ID }}
+      run: |
+        if [[ ! "${SOURCE_RUN_ID}" =~ ^[0-9]+$ ]]; then
+          echo "::error::CACHE_RETRY_RUN_ID must be a numeric Actions run ID."
+          exit 1
+        fi
+
+    - name: 📥 Download preserved recovery ccache artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: recovery-ccache-${{ inputs.CACHE_RETRY_RUN_ID }}
+        run-id: ${{ inputs.CACHE_RETRY_RUN_ID }}
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+
+    - name: 🔎 Verify repair artifact contents
+      run: |
+        set -Eeuo pipefail
+        test -d "${RECOVERY_CCACHE_DIR}"
+        test -n "$(find "${RECOVERY_CCACHE_DIR}" -type f -print -quit)" || {
+          echo "::error::The source artifact contains no recovery ccache files."
+          exit 1
+        }
+        du -sh "${RECOVERY_CCACHE_DIR}"
+        find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "recovered ccache file count=" $1}'
+        find "${RECOVERY_CCACHE_DIR}" -type f -printf '%s\n' | awk '{total += $1} END {printf "recovered ccache raw bytes=%d\n", total}'
+
+    - name: 💾 Save repaired recovery ccache to Actions cache
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+        key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-repair-${{ github.run_id }}
+
+    - name: ✅ Confirm repaired cache was saved
+      run: |
+        echo "Saved repaired recovery ccache from run ${{ inputs.CACHE_RETRY_RUN_ID }}."
+        echo "Cache key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-repair-${{ github.run_id }}"
+        {
+          echo "### ✅ Recovery ccache repair saved"
+          echo "- Source build run: \`${{ inputs.CACHE_RETRY_RUN_ID }}\`"
+          echo "- Cache key: \`recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-repair-${{ github.run_id }}\`"
+          du -sh "${RECOVERY_CCACHE_DIR}"
+        } >> "${GITHUB_STEP_SUMMARY}"
+
+    - name: 🩺 Diagnose cache-only repair failure
+      if: failure()
+      continue-on-error: true
+      run: |
+        echo "::error::Cache-only repair failed for source run ${{ inputs.CACHE_RETRY_RUN_ID }}."
+        echo "Check that the source run contains recovery-ccache-${{ inputs.CACHE_RETRY_RUN_ID }} and its one-day artifact retention has not expired."
+        du -sh "${RECOVERY_CCACHE_DIR}" 2>&1 || true
+        find "${RECOVERY_CCACHE_DIR}" -type f 2>/dev/null | wc -l | awk '{print "recovered files=" $1}'
