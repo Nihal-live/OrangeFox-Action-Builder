@@ -1,4 +1,4 @@
-name: OrangeFox - Build (miatoll, schedutil + tuned deadline I/O)
+name: 🦊 OrangeFox Beta · miatoll · fox_16.0
 
 # Credits to:
 # https://github.com/TeamWin
@@ -31,19 +31,18 @@ on:
       MANIFEST_BRANCH:
         description: 'OrangeFox Manifest Branch'
         required: true
-        default: '12.1'
+        default: '16.0'
         type: choice
         options:
-        - 12.1
-        - 11.0
+        - 16.0
       DEVICE_TREE:
         description: 'OrangeFox Device Tree'
         required: true
-        default: 'https://gitlab.com/OrangeFox/device/miatoll.git'
+        default: 'https://github.com/One4Lots/device_xiaomi_miatoll.git'
       DEVICE_TREE_BRANCH:
         description: 'OrangeFox Device Tree Branch (verify in the "Check device tree branches" step log)'
         required: true
-        default: 'fox_12.1'
+        default: 'fox_16.0'
       DEVICE_PATH:
         description: 'Specify your Device Path'
         required: true
@@ -77,6 +76,15 @@ on:
         description: 'Folder in THIS repo copied over the device tree (same relative paths). Empty = none'
         required: false
         default: ''
+      FOX_BUILD_TYPE:
+        description: 'Build channel; Beta uses the newer fox_16.0 preview source'
+        required: true
+        default: 'Beta'
+        type: choice
+        options:
+        - Beta
+        - Unofficial
+        - Stable
       RELEASE:
         description: 'Also publish a GitHub Release (artifacts are always uploaded)'
         required: true
@@ -86,9 +94,9 @@ on:
   workflow_call:
     inputs:
       BUILD_MODE: { type: string, required: false, default: 'full' }
-      MANIFEST_BRANCH: { type: string, required: false, default: '12.1' }
-      DEVICE_TREE: { type: string, required: false, default: 'https://gitlab.com/OrangeFox/device/miatoll.git' }
-      DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_12.1' }
+      MANIFEST_BRANCH: { type: string, required: false, default: '16.0' }
+      DEVICE_TREE: { type: string, required: false, default: 'https://github.com/One4Lots/device_xiaomi_miatoll.git' }
+      DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_16.0' }
       DEVICE_PATH: { type: string, required: false, default: 'device/xiaomi/miatoll' }
       DEVICE_NAME: { type: string, required: false, default: 'miatoll' }
       KERNEL_REPO: { type: string, required: false, default: 'https://github.com/Nihal-live/Erabous_Kernel.git' }
@@ -96,6 +104,7 @@ on:
       KERNEL_ZIP: { type: string, required: false, default: '' }
       KERNEL_VARIANT: { type: string, required: false, default: 'both' }
       OVERRIDE_DIR: { type: string, required: false, default: '' }
+      FOX_BUILD_TYPE: { type: string, required: false, default: 'Beta' }
       RELEASE: { type: boolean, required: false, default: false }
 
 concurrency:
@@ -109,6 +118,7 @@ defaults:
 
 env:
   FOX_DIR: ${{ github.workspace }}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
+  FOX_BUILD_TYPE: ${{ inputs.FOX_BUILD_TYPE }}
   FIX_SHA: fd98f33a722bd0bd52034f170bb91e2862654d6b
   FIX_REMOTE: https://gitlab.com/OrangeFox/bootable/Recovery.git
   # ---------------- kernel build settings (edit here) ----------------
@@ -122,19 +132,15 @@ env:
   NEUTRON_DIR: /home/runner/neutron-clang
   KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
   # Source port applied on the Imperial-X base before its build.
-  # Reusable kernel builds run in the caller's repository. Check out the
-  # maintained port source separately when that caller is another repository.
-  TOUCHSCREEN_PORT_INSTALLER: ${{ github.repository == 'Nihal-live/OrangeFox-Action-Builder' && 'ports/yuki-touchscreen/install.sh' || 'yuki-touchscreen-port-source/ports/yuki-touchscreen/install.sh' }}
+  TOUCHSCREEN_PORT_INSTALLER: ports/yuki-touchscreen/install.sh
   # No extra ad-hoc patches: driver provenance and port are tracked under ports/.
   PATCH_DIR: ''
   # Was an input before; change to boot / vendorboot if needed
   BUILD_TARGET: recovery
   # ------------------------------------------------------------------
-  # ccache dirs, pinned explicitly (no "~") so every step, and the
-  # cache restore/save actions, all agree on the exact same path.
+  # Kernel ccache path is explicit; recovery does not use ccache.
   # Kernel and recovery get separate dirs/keys: their object sets are
   # unrelated, so sharing one 5G cache would just thrash hit rates.
-  CCACHE_DIR: /home/runner/.ccache
   KERNEL_CCACHE_DIR: /home/runner/.ccache-kernel
 
 jobs:
@@ -149,17 +155,6 @@ jobs:
     steps:
     - name: 📥 Checkout
       uses: actions/checkout@v4
-
-    - name: 📥 Checkout maintained Yuki FT8756 port source for external callers
-      if: github.repository != 'Nihal-live/OrangeFox-Action-Builder'
-      uses: actions/checkout@v4
-      with:
-        repository: Nihal-live/OrangeFox-Action-Builder
-        ref: main
-        path: yuki-touchscreen-port-source
-        sparse-checkout: ports/yuki-touchscreen
-        sparse-checkout-cone-mode: true
-        persist-credentials: false
 
     - name: 🧹 Fast clean-up (parallel)
       run: |
@@ -639,7 +634,7 @@ jobs:
     name: 🦊 Build OrangeFox recovery by ${{ github.actor }}
     needs: kernel
     if: ${{ always() && inputs.BUILD_MODE != 'kernel-only' && (inputs.BUILD_MODE == 'recovery-only' || needs.kernel.result == 'success') }}
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -674,13 +669,6 @@ jobs:
         sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
         df -h /
         free -h
-
-    - name: 💾 Swap Space
-      uses: pierotofy/set-swap-space@master
-      with:
-        # Match the 12 GiB swap setting from the known-good build; the
-        # slim runner cleanup above reclaims space before creating swap.
-        swap-size-gb: 12
 
     - name: 📊 Disk and memory
       run: |
@@ -739,7 +727,7 @@ jobs:
         fi
 
     - name: 📋 Set-up Manifest
-      if: (inputs.MANIFEST_BRANCH == '11.0' || inputs.MANIFEST_BRANCH == '12.1') && inputs.BUILD_MODE != 'kernel-only'
+      if: inputs.MANIFEST_BRANCH == '16.0' && inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -uo pipefail
         LOG="${GITHUB_WORKSPACE}/manifest_sync.log"
@@ -773,6 +761,14 @@ jobs:
           echo "Manifest sync attempt $attempt failed (exit $sync_rc); disk status:" | tee -a "$LOG"
           df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
           tail -n 60 "$LOG"
+          free_gib=$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -1 | tr -dc '0-9')
+          if grep -Eqi 'No space left on device|Errno 28|ENOSPC' "$LOG" || [ "${free_gib:-0}" -lt 2 ]; then
+            echo "::error::Disk exhausted during OrangeFox manifest sync (free=${free_gib:-unknown} GiB); stopping retries."
+            df -hT "${GITHUB_WORKSPACE}" | tee -a "$LOG" || true
+            df -ih "${GITHUB_WORKSPACE}" | tee -a "$LOG" || true
+            sudo du -xhd1 /opt /usr/local /home/runner "${FOX_DIR}" 2>/dev/null | sort -h | tail -40 || true
+            exit 1
+          fi
           if [ "$attempt" -lt 2 ]; then sleep 10; fi
         done
         if [ "$sync_rc" -ne 0 ]; then
@@ -784,6 +780,41 @@ jobs:
         fi
         echo "Manifest sync completed; disk after sync:" | tee -a "$LOG"
         df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
+
+    - name: 🧹 Reclaim manifest metadata and maximize recovery RAM
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -Eeuo pipefail
+        # repo metadata is no longer needed by the build; reclaim it before
+        # allocating disk-backed swap so sync gets the full volume.
+        if [ -d "${FOX_DIR}/.repo" ]; then
+          du -sh "${FOX_DIR}/.repo" || true
+          rm -rf "${FOX_DIR}/.repo"
+        fi
+        sudo swapoff /swapfile 2>/dev/null || true
+        sudo rm -f /swapfile 2>/dev/null || true
+        FREE_GB="$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -n1 | tr -dc '0-9')"
+        REQUESTED_GB=15
+        BUILD_RESERVE_GB=8
+        SWAP_GB=$((FREE_GB - BUILD_RESERVE_GB))
+        [ "${SWAP_GB}" -ge 0 ] || SWAP_GB=0
+        [ "${SWAP_GB}" -le "${REQUESTED_GB}" ] || SWAP_GB="${REQUESTED_GB}"
+        echo "Post-sync free=${FREE_GB} GiB; preserving ${BUILD_RESERVE_GB} GiB for output; swap=${SWAP_GB} GiB."
+        if [ "${SWAP_GB}" -gt 0 ]; then
+          sudo fallocate -l "${SWAP_GB}G" /swapfile || \
+            sudo dd if=/dev/zero of=/swapfile bs=1M count=$((SWAP_GB * 1024)) status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null
+          sudo swapon /swapfile
+          sudo sysctl -w vm.swappiness=10 >/dev/null
+          sudo sysctl -w vm.vfs_cache_pressure=50 >/dev/null
+        else
+          echo "::warning::No free disk remains for swap; keep all space for image output."
+        fi
+        echo "Recovery swap: ${SWAP_GB} GiB"
+        df -h "${GITHUB_WORKSPACE}"
+        free -h
+        swapon --show
 
     - name: 🌳 Clone Device Tree
       if: inputs.BUILD_MODE != 'kernel-only'
@@ -962,27 +993,6 @@ jobs:
         sed -n '55,125p' BoardConfig.mk
         grep -rIn -i "fbev2" --include=*.mk --include=*.sh --include=*.md . | head
 
-    - name: ♻️ Restore ccache
-      if: inputs.BUILD_MODE != 'kernel-only'
-      uses: actions/cache/restore@v4
-      with:
-        path: /home/runner/.ccache
-        key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
-        restore-keys: |
-          ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-
-
-    - name: ⚙️ Setup ccache
-      if: inputs.BUILD_MODE != 'kernel-only'
-      run: |
-        sudo apt-get install -y ccache
-        mkdir -p "$CCACHE_DIR"
-        # Keep the restored cache from consuming scarce Android build space.
-        ccache --set-config=max_size=1G
-        ccache --set-config=compression=true
-        ccache --set-config=sloppiness=include_file_mtime,time_macros
-        ccache -c
-        ccache -z
-
     - name: 🔍 Diagnostics (product names, kernel, hardware-control flag)
       if: inputs.BUILD_MODE != 'kernel-only'
       continue-on-error: true
@@ -998,25 +1008,15 @@ jobs:
         echo "===== hardware control flags in tree ====="
         grep -rIn -i "HARDWARE_CONTROL" vendor/recovery bootable/recovery ${{ inputs.DEVICE_PATH }} 2>/dev/null | head -20 || true
 
-    - name: 💽 Recovery disk headroom
+    - name: 📊 Recovery disk and memory headroom
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
-        df -h /
+        df -h "${FOX_DIR}" || df -h /
         free -h
-        du -sh "${FOX_DIR}" "$CCACHE_DIR" 2>/dev/null || true
-        available_gib=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
+        available_gib=$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -1 | tr -dc '0-9')
         echo "Available workspace disk: ${available_gib} GiB"
-        # ccache is expendable if workspace headroom is tight: remove its
-        # restored contents below 8 GiB, then report the resulting free space.
-        if [ -z "$available_gib" ] || [ "$available_gib" -lt 8 ]; then
-          echo "::warning::Low disk headroom before Soong; clearing ccache to reclaim build space."
-          ccache -C || true
-          df -h /
-          available_gib=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
-          echo "Available workspace disk after ccache clear: ${available_gib} GiB"
-          sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -40 || true
-        fi
+        sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -40 || true
 
     - name: 🦊 Building OrangeFox
       id: orangefox
@@ -1028,6 +1028,7 @@ jobs:
         set +e
         source build/envsetup.sh
         export ALLOW_MISSING_DEPENDENCIES=true
+        export FOX_BUILD_TYPE="${{ inputs.FOX_BUILD_TYPE }}"
         N="${{ inputs.DEVICE_NAME }}"
 
         # Record live disk and memory headroom while Soong/Ninja runs, so an
@@ -1045,55 +1046,24 @@ jobs:
         DISK_MONITOR_PID=$!
         trap 'kill "$DISK_MONITOR_PID" 2>/dev/null || true; wait "$DISK_MONITOR_PID" 2>/dev/null || true' EXIT
 
-        # Some runners hit a transient "Read-only file system" error from
-        # ccache mid-build (its tmp dir write fails even though df showed
-        # plenty of free space at job start -- a runner-VM disk hiccup, not
-        # anything our patches/tree did). That kills ninja outright even
-        # though the real fix -- just not using ccache -- is harmless for a
-        # recovery-only build this small. Retry once with ccache off if we
-        # see that exact signature; any other failure is reported as-is.
-        attempt=1
-        max_attempts=2
-        use_ccache=1
-        while [ "$attempt" -le "$max_attempts" ]; do
-          if [ "$use_ccache" = "1" ]; then
-            export USE_CCACHE=1
-            export CCACHE_EXEC=$(which ccache)
-            export CCACHE_DIR=$HOME/.ccache
-            echo "== build attempt $attempt (ccache on) =="
-          else
-            export USE_CCACHE=0
-            unset CCACHE_EXEC CCACHE_DIR
-            echo "== build attempt $attempt (ccache off) =="
-          fi
-
-          echo "=== attempt $attempt started $(date -Is); host=$(hostname); jobs=$(nproc) ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
-          (
-            set -e
-            set -o pipefail
-            lunch twrp_${N}-eng || lunch fox_${N}-eng
-            mka adbd ${BUILD_TARGET}image
-          ) 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
-          RC=${PIPESTATUS[0]}
-          echo "=== attempt $attempt finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
-
-          if [ "$RC" -eq 0 ]; then
-            echo "build succeeded on attempt $attempt"
-            break
-          fi
-          if [ "$attempt" -eq "$max_attempts" ]; then
-            echo "::error::build failed after $max_attempts attempt(s)"
-            exit "$RC"
-          fi
-          if grep -qE "ccache: error|Read-only file system" "${GITHUB_WORKSPACE}/build.log"; then
-            echo "::warning::ccache/filesystem hiccup detected mid-build, retrying once without ccache"
-            use_ccache=0
-          else
-            echo "::error::build failed for a reason unrelated to ccache, not retrying"
-            exit "$RC"
-          fi
-          attempt=$((attempt+1))
-        done
+        # Recovery ccache is deliberately disabled: the cache consumes disk
+        # needed by the source tree and image output. Keep Ninja bounded too.
+        export USE_CCACHE=0
+        unset CCACHE_EXEC CCACHE_DIR
+        echo "=== build started $(date -Is); host=$(hostname); jobs=2; FOX_BUILD_TYPE=${FOX_BUILD_TYPE} ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
+        (
+          set -e
+          set -o pipefail
+          lunch twrp_${N}-eng || lunch fox_${N}-eng
+          mka -j2 adbd ${BUILD_TARGET}image
+        ) 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
+        RC=${PIPESTATUS[0]}
+        echo "=== build finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
+        if [ "$RC" -ne 0 ]; then
+          echo "::error::OrangeFox beta build failed (exit $RC)"
+          exit "$RC"
+        fi
+        echo "OrangeFox build succeeded"
 
     - name: 🚨 Recovery build failure diagnostics
       if: steps.orangefox.outcome == 'failure' && inputs.BUILD_MODE != 'kernel-only'
@@ -1120,25 +1090,6 @@ jobs:
           echo "=== tail: $f ==="
           tail -n 100 "$f" || true
         done
-
-    - name: 📁 Ensure ccache dir exists
-      # Same belt-and-suspenders as the kernel side: whatever happened
-      # during the build, make sure the path is there before the save
-      # action looks for it, so a mid-build hiccup can't turn into a
-      # "Path Validation Error... no cache is being saved" every run.
-      if: always() && inputs.BUILD_MODE != 'kernel-only'
-      run: mkdir -p "$CCACHE_DIR"
-
-    - name: 💾 Save ccache
-      if: always() && inputs.BUILD_MODE != 'kernel-only'
-      uses: actions/cache/save@v4
-      with:
-        path: /home/runner/.ccache
-        key: ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
-
-    - name: 📊 ccache stats
-      if: always() && inputs.BUILD_MODE != 'kernel-only'
-      run: ccache -s
 
     - name: 📋 List outputs
       if: always() && inputs.BUILD_MODE != 'kernel-only'
