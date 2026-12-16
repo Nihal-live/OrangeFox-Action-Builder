@@ -7,14 +7,12 @@
 #  Tree   : One4Lots/device_xiaomi_miatoll @ fox_16.0
 #  Source : https://gitlab.com/OrangeFox/Manifest.git -b fox_16.0
 #
-#  Pipeline
-#    A. Reclaim storage → adapt swap to measured headroom → deps
-#    B. Metadata
-#    C. fox_16.0 sync (trimmed, depth=1) → device tree → lunch → verify
-#    D. mka adbd <target>
-#    E. Package + SHA-256 + release notes
-#  F. Artifact → GitHub Release → Telegram
-#    G. Failure alert + diagnostics
+#  🧭 Pipeline
+#    🧩 Kernel  → Erabous + Yuki FT8756
+#    🧹 Recovery → storage / deps → fox_16.0 sync → device tree → lunch → build
+#    📦 Package → SHA-256 + release notes + workflow artifact
+#    📤 Publish → GitHub Release and/or Telegram
+#    🚨 Failure → alert + diagnostics
 #
 #  Touchscreen-port note: the kernel job reuses the maintained Erabous build,
 #  which installs the Yuki FT8756 port before compiling. The recovery job then
@@ -23,7 +21,7 @@
 #  still required; this workflow must not be called proven until that test passes.
 # =============================================================================
 
-name: OrangeFox Recovery (miatoll · fox_16.0)
+name: 🦊 OrangeFox Recovery · miatoll · fox_16.0
 
 # -----------------------------------------------------------------------------
 # 1 — TRIGGER & INPUTS
@@ -154,13 +152,12 @@ env:
   TRIM_MANIFEST: ${{ inputs.trim_manifest }}
 
 # =============================================================================
-# 3 — BUILD JOB
+# 3 — 🏗️ BUILD JOBS
 # =============================================================================
 jobs:
-  # Reuse the already-tested kernel build from this project. It overlays the
-  # Yuki FT8756 driver and uploads kernel_out/Image.gz-dtb for the recovery job.
+  # 🧩 JOB 1 — KERNEL | tested Erabous base + maintained Yuki FT8756 port
   kernel:
-    name: 🧩 Build Erabous kernel with Yuki FT8756
+    name: 🧩 Kernel · Erabous + Yuki FT8756
     uses: Nihal-live/OrangeFox-Action-Builder/.github/workflows/OrangeFox-Compile.yml@main
     # Inherit the caller's contents: write grant: the reusable workflow's
     # skipped recovery job declares write permission for optional releases.
@@ -173,11 +170,36 @@ jobs:
       KERNEL_BRANCH: main
       RELEASE: false
 
-  build:
-    name: fox_16.0 · ${{ inputs.device_codename }} · ${{ inputs.build_target }}
+  # 🦊 JOB 2 — RECOVERY | sync fox_16.0, inject kernel, build + package
+  recovery:
+    name: 🦊 Recovery · fox_16.0 · ${{ inputs.device_codename }}
     needs: kernel
     runs-on: ${{ inputs.runner_label }}
     timeout-minutes: 360
+    outputs:
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      fox_release: ${{ steps.meta.outputs.fox_release }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+      build_date_human: ${{ steps.meta.outputs.build_date_human }}
+      build_start_epoch: ${{ steps.meta.outputs.build_start_epoch }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      tree_subject: ${{ steps.meta.outputs.tree_subject }}
+      target: ${{ steps.meta.outputs.target }}
+      tree_branch: ${{ steps.meta.outputs.tree_branch }}
+      manifest_branch: ${{ steps.meta.outputs.manifest_branch }}
+      build_type: ${{ steps.meta.outputs.build_type }}
+      runner: ${{ steps.meta.outputs.runner }}
+      swap_gb: ${{ steps.meta.outputs.swap_gb }}
+      trim: ${{ steps.meta.outputs.trim }}
+      run_url: ${{ steps.meta.outputs.run_url }}
+      zip_name: ${{ steps.package.outputs.zip_name }}
+      zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
+      zip_size: ${{ steps.package.outputs.zip_size }}
+      zip_bytes: ${{ steps.package.outputs.zip_bytes }}
+      img_name: ${{ steps.package.outputs.img_name }}
+      img_sha256: ${{ steps.package.outputs.img_sha256 }}
+      img_size: ${{ steps.package.outputs.img_size }}
+      release_tag: ${{ steps.package.outputs.release_tag }}
 
     steps:
       # =========================================================================
@@ -521,7 +543,9 @@ jobs:
           set -o pipefail
           [ -n "${FOX_RELEASE}" ] || FOX_RELEASE="R12.x"
 
+          BUILD_START_EPOCH="$(date +%s)"
           {
+            echo "build_start_epoch=${BUILD_START_EPOCH}"
             echo "build_date=${BUILD_DATE}"
             echo "build_date_human=${BUILD_DATE_HUMAN}"
             echo "short_sha=${SHORT_SHA}"
@@ -544,7 +568,6 @@ jobs:
             echo "FOX_RELEASE=${FOX_RELEASE}"
           } >> "${GITHUB_ENV}"
 
-          date +%s > "${RUNNER_TEMP}/build_start_epoch"
           echo "OrangeFox ${FOX_RELEASE} · ${DEVICE_INPUT} · ${BUILD_DATE} · tag ${TAG}"
 
       # =========================================================================
@@ -1343,8 +1366,8 @@ jobs:
             echo
             echo "- Built from the official OrangeFox \`fox_16.0\` manifest; device tree pinned at"
             echo "  \`${{ steps.meta.outputs.short_sha }}\`."
-            echo "- FBEv2 prebuilts (\`Image.gz\` + \`dtbo\` + \`dtb\`) are shipped in the device tree and"
-            echo "  verified during the build, so the recovery boots with a known-good kernel."
+            echo "- Kernel rebuilt from Erabous with the Yuki FT8756 touchscreen port; the device tree's"
+            echo "  FBEv2 DTBO is paired with DTBs from the kernel build. Verify boot and touch on-device."
             if [ "${{ steps.meta.outputs.build_type }}" = "Stable" ]; then
               echo "- **Stable** build — tested by the maintainer for daily use."
             else
@@ -1362,160 +1385,19 @@ jobs:
           echo "release notes: ${NOTES} ($(wc -l < "${NOTES}") lines)"
 
       # =========================================================================
-      # SECTION F — ARTIFACT · RELEASE · TELEGRAM
+      # SECTION F — STAGE RECOVERY ARTIFACTS FOR THE PUBLISH JOB
       # =========================================================================
-      - name: ⬆️ Upload workflow artifacts
+      - name: 📦 Stage recovery artifacts for publishing
         if: success()
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.meta.outputs.artifact_name }}
-          path: artifacts/*
+          path: |
+            artifacts/*
+            release-notes.md
           if-no-files-found: error
           retention-days: 30
-          compression-level: 0     # the zip/img are already compressed
-
-      - name: 📝 Publish GitHub Release
-        id: release
-        if: success() && inputs.upload_release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.package.outputs.release_tag }}
-          name: 🦊 OrangeFox ${{ steps.meta.outputs.fox_release }} · miatoll · ${{ steps.meta.outputs.build_date }}
-          body_path: release-notes.md
-          target_commitish: ${{ github.sha }}
-          overwrite_files: true
-          fail_on_unmatched_files: false
-          draft: false
-          # Beta/Unofficial builds are community test builds: mark them as a
-          # pre-release so nobody mistakes them for a Stable release.
-          prerelease: ${{ inputs.fox_build_type != 'Stable' }}
-          make_latest: ${{ inputs.fox_build_type == 'Stable' && 'true' || 'false' }}
-          files: |
-            artifacts/*.zip
-            artifacts/*.img
-            artifacts/*.sha256
-            artifacts/SHA256SUMS.txt
-
-      - name: 📣 Telegram — build report
-        if: success() && inputs.send_telegram
-        env:
-          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          RELEASE_URL: ${{ steps.release.outputs.url }}
-          DEVICE_INPUT: ${{ inputs.device_codename }}
-        run: |
-          set -euo pipefail
-          if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
-            echo "::notice::TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set — skipping Telegram."
-            exit 0
-          fi
-
-          API="https://api.telegram.org/bot${TG_TOKEN}"
-          START_EPOCH="$(cat "${RUNNER_TEMP}/build_start_epoch" 2>/dev/null || echo 0)"
-          NOW_EPOCH="$(date +%s)"
-          if [ "${START_EPOCH:-0}" -gt 0 ]; then
-            SECS=$((NOW_EPOCH - START_EPOCH)); DURATION="$((SECS / 60))m $((SECS % 60))s"
-          else
-            DURATION="n/a"
-          fi
-
-          # %0A is a newline for Telegram; --data-urlencode handles the rest.
-          M="<b>🦊 ORANGEFOX RECOVERY · BUILD COMPLETE</b>%0A"
-          M+="━━━━━━━━━━━━━━━━━━━━━━%0A%0A"
-          M+="<b>📱 Device</b>  Redmi Note 9S / 9 Pro / 9 Pro Max / POCO M2 Pro%0A"
-          M+="<b>🏷️ Codename</b>  <code>${DEVICE_INPUT}</code>%0A"
-          M+="<b>⚙️ Platform</b>  SM7125 Snapdragon 720G (atoll)%0A%0A"
-          M+="<b>🧩 Base</b>  OrangeFox <b>${FOX_RELEASE}</b> · <code>${{ steps.meta.outputs.manifest_branch }}</code> (Android 16)%0A"
-          if [ "${{ inputs.fox_build_type }}" = "Stable" ]; then
-            M+="<b>🏅 Channel</b>  <b>Stable</b>%0A"
-          else
-            M+="<b>🧪 Channel</b>  <b>${{ inputs.fox_build_type }}</b> — community test build%0A"
-          fi
-          M+="<b>🎛️ Target</b>  <code>${{ inputs.build_target }}</code> · <code>${{ steps.meta.outputs.build_type }}</code>%0A"
-          M+="<b>🌳 Tree</b>  <code>${{ steps.meta.outputs.tree_branch }}</code> @ <code>${{ steps.meta.outputs.short_sha }}</code>%0A"
-          M+="<b>🗜️ Trim</b>  <code>${{ steps.meta.outputs.trim }}</code>%0A"
-          M+="<b>⏱️ Built</b>  ${{ steps.meta.outputs.build_date_human }}%0A"
-          M+="<b>⌛ Duration</b>  ${DURATION}%0A"
-          M+="<b>🖥️ Runner</b>  <code>${{ steps.meta.outputs.runner }}</code> · ${{ steps.meta.outputs.swap_gb }} GB swap%0A%0A"
-          M+="<b>📦 ARTIFACTS</b>%0A"
-          if [ -n "${BUILD_ZIP_NAME:-}" ]; then
-            M+="• <code>${BUILD_ZIP_NAME}</code> · ${{ steps.package.outputs.zip_size }}%0A"
-            M+="<code>${BUILD_ZIP_SHA}</code>%0A"
-          fi
-          M+="• <code>${BUILD_IMG_NAME}</code> · ${{ steps.package.outputs.img_size }}%0A"
-          M+="<code>${BUILD_IMG_SHA}</code>%0A%0A"
-          if [ -n "${RELEASE_URL:-}" ]; then
-            M+="<b>⬇️ DOWNLOAD</b>  <a href=\"${RELEASE_URL}\">GitHub Release</a>%0A"
-          else
-            M+="<b>⬇️ DOWNLOAD</b>  <a href=\"${{ steps.meta.outputs.run_url }}\">Workflow artifacts</a>%0A"
-          fi
-          M+="<b>🔗 RUN</b>  <a href=\"${{ steps.meta.outputs.run_url }}\">#${{ github.run_number }}</a>%0A%0A"
-          M+="<b>🚀 FLASH</b>%0A"
-          if [ "${{ inputs.build_target }}" = "bootimage" ]; then
-            M+="<code>fastboot flash boot ${BUILD_IMG_NAME}</code>"
-          else
-            M+="<code>fastboot flash recovery ${BUILD_IMG_NAME}</code>"
-          fi
-
-          if curl -sS --max-time 60 --retry 3 --retry-delay 5 \
-               -X POST "${API}/sendMessage" \
-               -d "chat_id=${TG_CHAT_ID}" \
-               -d "parse_mode=HTML" \
-               -d "disable_web_page_preview=true" \
-               --data-urlencode "text=${M}" >/dev/null; then
-            echo "Telegram build report sent."
-          else
-            echo "::warning::Telegram report failed (non-fatal)."
-          fi
-
-      - name: 📤 Telegram — deliver the installer zip
-        if: success() && inputs.send_telegram && steps.package.outputs.zip_name != ''
-        env:
-          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          RELEASE_URL: ${{ steps.release.outputs.url }}
-        run: |
-          set -euo pipefail
-          if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
-            echo "::notice::Telegram secrets unset — skipping document upload."; exit 0
-          fi
-
-          API="https://api.telegram.org/bot${TG_TOKEN}"
-          FILE="${ART_DIR}/${BUILD_ZIP_NAME:-}"
-          LIMIT=52428800   # Bot API sendDocument ceiling: 50 MiB
-
-          if [ -z "${BUILD_ZIP_NAME:-}" ] || [ ! -f "${FILE}" ]; then
-            echo "::warning::No installer zip to upload."; exit 0
-          fi
-
-          SIZE="$(stat -c%s "${FILE}")"
-          if [ "${SIZE}" -gt "${LIMIT}" ]; then
-            echo "::notice::${BUILD_ZIP_NAME} is ${SIZE} B (> 50 MiB) — sending the release link instead."
-            L="<b>📦 ${BUILD_ZIP_NAME}</b> (${{ steps.package.outputs.zip_size }}) is larger than Telegram's 50 MiB limit."
-            if [ -n "${RELEASE_URL:-}" ]; then
-              L+=" Download it from the <a href=\"${RELEASE_URL}\">GitHub Release</a>."
-            else
-              L+=" Download it from the workflow artifacts: ${{ steps.meta.outputs.run_url }}"
-            fi
-            curl -sS --max-time 60 --retry 3 --retry-delay 5 \
-              -X POST "${API}/sendMessage" -d "chat_id=${TG_CHAT_ID}" -d "parse_mode=HTML" \
-              --data-urlencode "text=${L}" >/dev/null || true
-            exit 0
-          fi
-
-          CAPTION="$(printf '<b>🦊 OrangeFox %s — miatoll</b>\n<code>%s</code> · %s\nSHA-256: <code>%s</code>\nFlashing: <code>fastboot flash recovery</code>' \
-            "${FOX_RELEASE}" "${BUILD_ZIP_NAME}" "${{ steps.package.outputs.zip_size }}" "${BUILD_ZIP_SHA}")"
-
-          if curl -sS --max-time 300 --retry 2 --retry-delay 5 \
-               -X POST "${API}/sendDocument" \
-               -F "chat_id=${TG_CHAT_ID}" \
-               -F "parse_mode=HTML" \
-               -F "document=@${FILE}" \
-               -F "caption=${CAPTION}" >/dev/null; then
-            echo "Uploaded ${BUILD_ZIP_NAME} to Telegram."
-          else
-            echo "::warning::Telegram upload failed — the GitHub Release still carries the file."
-          fi
+          compression-level: 0
 
       # =========================================================================
       # SECTION G — FAILURE PATH & DIAGNOSTICS
@@ -1591,3 +1473,173 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}" 2>/dev/null || true
           df -h || true
           free -h || true
+
+
+  # 📤 JOB 3 — PUBLISH | optional GitHub Release and/or Telegram delivery
+  publish:
+    name: 📤 Publish · GitHub Release / Telegram
+    needs: recovery
+    if: ${{ success() && (inputs.upload_release || inputs.send_telegram) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      release_url: ${{ steps.release.outputs.url }}
+    env:
+      ART_DIR: ${{ github.workspace }}/artifacts
+      DEVICE_INPUT: ${{ inputs.device_codename }}
+      FOX_RELEASE: ${{ needs.recovery.outputs.fox_release }}
+      BUILD_ZIP_NAME: ${{ needs.recovery.outputs.zip_name }}
+      BUILD_IMG_NAME: ${{ needs.recovery.outputs.img_name }}
+      BUILD_ZIP_SHA: ${{ needs.recovery.outputs.zip_sha256 }}
+      BUILD_IMG_SHA: ${{ needs.recovery.outputs.img_sha256 }}
+    steps:
+      - name: 📥 Download recovery artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.recovery.outputs.artifact_name }}
+          path: ${{ github.workspace }}
+
+      - name: 📝 Publish GitHub Release
+        id: release
+        if: success() && inputs.upload_release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.recovery.outputs.release_tag }}
+          name: 🦊 OrangeFox ${{ needs.recovery.outputs.fox_release }} · miatoll · ${{ needs.recovery.outputs.build_date }}
+          body_path: release-notes.md
+          target_commitish: ${{ github.sha }}
+          overwrite_files: true
+          fail_on_unmatched_files: false
+          draft: false
+          # Beta/Unofficial builds are community test builds: mark them as a
+          # pre-release so nobody mistakes them for a Stable release.
+          prerelease: ${{ inputs.fox_build_type != 'Stable' }}
+          make_latest: ${{ inputs.fox_build_type == 'Stable' && 'true' || 'false' }}
+          files: |
+            artifacts/*.zip
+            artifacts/*.img
+            artifacts/*.sha256
+            artifacts/SHA256SUMS.txt
+
+      - name: 📣 Telegram — build report
+        if: success() && inputs.send_telegram
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+          DEVICE_INPUT: ${{ inputs.device_codename }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "::notice::TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set — skipping Telegram."
+            exit 0
+          fi
+
+          API="https://api.telegram.org/bot${TG_TOKEN}"
+          START_EPOCH="${{ needs.recovery.outputs.build_start_epoch }}"
+          NOW_EPOCH="$(date +%s)"
+          if [ "${START_EPOCH:-0}" -gt 0 ]; then
+            SECS=$((NOW_EPOCH - START_EPOCH)); DURATION="$((SECS / 60))m $((SECS % 60))s"
+          else
+            DURATION="n/a"
+          fi
+
+          # %0A is a newline for Telegram; --data-urlencode handles the rest.
+          M="<b>🦊 ORANGEFOX RECOVERY · BUILD COMPLETE</b>%0A"
+          M+="━━━━━━━━━━━━━━━━━━━━━━%0A%0A"
+          M+="<b>📱 Device</b>  Redmi Note 9S / 9 Pro / 9 Pro Max / POCO M2 Pro%0A"
+          M+="<b>🏷️ Codename</b>  <code>${DEVICE_INPUT}</code>%0A"
+          M+="<b>⚙️ Platform</b>  SM7125 Snapdragon 720G (atoll)%0A%0A"
+          M+="<b>🧩 Base</b>  OrangeFox <b>${FOX_RELEASE}</b> · <code>${{ needs.recovery.outputs.manifest_branch }}</code> (Android 16)%0A"
+          if [ "${{ inputs.fox_build_type }}" = "Stable" ]; then
+            M+="<b>🏅 Channel</b>  <b>Stable</b>%0A"
+          else
+            M+="<b>🧪 Channel</b>  <b>${{ inputs.fox_build_type }}</b> — community test build%0A"
+          fi
+          M+="<b>🎛️ Target</b>  <code>${{ inputs.build_target }}</code> · <code>${{ needs.recovery.outputs.build_type }}</code>%0A"
+          M+="<b>🌳 Tree</b>  <code>${{ needs.recovery.outputs.tree_branch }}</code> @ <code>${{ needs.recovery.outputs.short_sha }}</code>%0A"
+          M+="<b>🗜️ Trim</b>  <code>${{ needs.recovery.outputs.trim }}</code>%0A"
+          M+="<b>⏱️ Built</b>  ${{ needs.recovery.outputs.build_date_human }}%0A"
+          M+="<b>⌛ Duration</b>  ${DURATION}%0A"
+          M+="<b>🖥️ Runner</b>  <code>${{ needs.recovery.outputs.runner }}</code> · ${{ needs.recovery.outputs.swap_gb }} GB swap%0A%0A"
+          M+="<b>📦 ARTIFACTS</b>%0A"
+          if [ -n "${BUILD_ZIP_NAME:-}" ]; then
+            M+="• <code>${BUILD_ZIP_NAME}</code> · ${{ needs.recovery.outputs.zip_size }}%0A"
+            M+="<code>${BUILD_ZIP_SHA}</code>%0A"
+          fi
+          M+="• <code>${BUILD_IMG_NAME}</code> · ${{ needs.recovery.outputs.img_size }}%0A"
+          M+="<code>${BUILD_IMG_SHA}</code>%0A%0A"
+          if [ -n "${RELEASE_URL:-}" ]; then
+            M+="<b>⬇️ DOWNLOAD</b>  <a href=\"${RELEASE_URL}\">GitHub Release</a>%0A"
+          else
+            M+="<b>⬇️ DOWNLOAD</b>  <a href=\"${{ needs.recovery.outputs.run_url }}\">Workflow artifacts</a>%0A"
+          fi
+          M+="<b>🔗 RUN</b>  <a href=\"${{ needs.recovery.outputs.run_url }}\">#${{ github.run_number }}</a>%0A%0A"
+          M+="<b>🚀 FLASH</b>%0A"
+          if [ "${{ inputs.build_target }}" = "bootimage" ]; then
+            M+="<code>fastboot flash boot ${BUILD_IMG_NAME}</code>"
+          else
+            M+="<code>fastboot flash recovery ${BUILD_IMG_NAME}</code>"
+          fi
+
+          if curl -sS --max-time 60 --retry 3 --retry-delay 5 \
+               -X POST "${API}/sendMessage" \
+               -d "chat_id=${TG_CHAT_ID}" \
+               -d "parse_mode=HTML" \
+               -d "disable_web_page_preview=true" \
+               --data-urlencode "text=${M}" >/dev/null; then
+            echo "Telegram build report sent."
+          else
+            echo "::warning::Telegram report failed (non-fatal)."
+          fi
+
+      - name: 📤 Telegram — deliver the installer zip
+        if: success() && inputs.send_telegram && needs.recovery.outputs.zip_name != ''
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "::notice::Telegram secrets unset — skipping document upload."; exit 0
+          fi
+
+          API="https://api.telegram.org/bot${TG_TOKEN}"
+          FILE="${ART_DIR}/${BUILD_ZIP_NAME:-}"
+          LIMIT=52428800   # Bot API sendDocument ceiling: 50 MiB
+
+          if [ -z "${BUILD_ZIP_NAME:-}" ] || [ ! -f "${FILE}" ]; then
+            echo "::warning::No installer zip to upload."; exit 0
+          fi
+
+          SIZE="$(stat -c%s "${FILE}")"
+          if [ "${SIZE}" -gt "${LIMIT}" ]; then
+            echo "::notice::${BUILD_ZIP_NAME} is ${SIZE} B (> 50 MiB) — sending the release link instead."
+            L="<b>📦 ${BUILD_ZIP_NAME}</b> (${{ needs.recovery.outputs.zip_size }}) is larger than Telegram's 50 MiB limit."
+            if [ -n "${RELEASE_URL:-}" ]; then
+              L+=" Download it from the <a href=\"${RELEASE_URL}\">GitHub Release</a>."
+            else
+              L+=" Download it from the workflow artifacts: ${{ needs.recovery.outputs.run_url }}"
+            fi
+            curl -sS --max-time 60 --retry 3 --retry-delay 5 \
+              -X POST "${API}/sendMessage" -d "chat_id=${TG_CHAT_ID}" -d "parse_mode=HTML" \
+              --data-urlencode "text=${L}" >/dev/null || true
+            exit 0
+          fi
+
+          CAPTION="$(printf '<b>🦊 OrangeFox %s — miatoll</b>\n<code>%s</code> · %s\nSHA-256: <code>%s</code>\nFlashing: <code>fastboot flash recovery</code>' \
+            "${FOX_RELEASE}" "${BUILD_ZIP_NAME}" "${{ needs.recovery.outputs.zip_size }}" "${BUILD_ZIP_SHA}")"
+
+          if curl -sS --max-time 300 --retry 2 --retry-delay 5 \
+               -X POST "${API}/sendDocument" \
+               -F "chat_id=${TG_CHAT_ID}" \
+               -F "parse_mode=HTML" \
+               -F "document=@${FILE}" \
+               -F "caption=${CAPTION}" >/dev/null; then
+            echo "Uploaded ${BUILD_ZIP_NAME} to Telegram."
+          else
+            echo "::warning::Telegram upload failed — the GitHub Release still carries the file."
+          fi
