@@ -638,6 +638,7 @@ jobs:
     timeout-minutes: 350
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RECOVERY_CCACHE_DIR: /home/runner/.ccache-recovery
     permissions:
       contents: write
     steps:
@@ -692,7 +693,7 @@ jobs:
         trap 'rc=$?; trap - ERR; echo "::error::Build Environment failed at line ${LINENO} (exit $rc)"; if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then { echo "### Build Environment failure"; echo "```text"; tail -n 100 "$LOG"; echo "```"; } >> "$GITHUB_STEP_SUMMARY"; fi; exit "$rc"' ERR
         echo "Preparing OrangeFox build dependencies"
         sudo apt-get update
-        sudo apt-get install -y aria2
+        sudo apt-get install -y aria2 ccache
         attempt=1
         while [ "$attempt" -le 3 ]; do
           echo "Cloning OrangeFox build scripts (attempt $attempt/3)"
@@ -781,25 +782,70 @@ jobs:
         echo "Manifest sync completed; disk after sync:" | tee -a "$LOG"
         df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
 
-    - name: 🧹 Reclaim manifest metadata and maximize recovery RAM
+    - name: 🧹 Reclaim manifest metadata before restoring recovery cache
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
         # repo metadata is no longer needed by the build; reclaim it before
-        # allocating disk-backed swap so sync gets the full volume.
+        # restoring ccache or allocating disk-backed swap.
         if [ -d "${FOX_DIR}/.repo" ]; then
           du -sh "${FOX_DIR}/.repo" || true
           rm -rf "${FOX_DIR}/.repo"
         fi
+        df -h "${GITHUB_WORKSPACE}"
+
+    - name: 🔎 Check disk budget for recovery cache restore
+      id: cache_budget
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        FREE_GB="$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -n1 | tr -dc '0-9')"
+        if [ "${FREE_GB:-0}" -ge 12 ]; then
+          echo "restore=true" >> "${GITHUB_OUTPUT}"
+          echo "use_ccache=true" >> "${GITHUB_OUTPUT}"
+          echo "${FREE_GB} GiB free; bounded 1 GiB cache restore allowed."
+        else
+          echo "restore=false" >> "${GITHUB_OUTPUT}"
+          echo "use_ccache=false" >> "${GITHUB_OUTPUT}"
+          echo "::warning::Only ${FREE_GB:-0} GiB free; skipping ccache to protect source and image space."
+        fi
+
+    - name: ♻️ Restore recovery ccache
+      if: inputs.BUILD_MODE != 'kernel-only' && steps.cache_budget.outputs.restore == 'true'
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+        key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
+        restore-keys: |
+          recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-
+
+    - name: ⚙️ Configure recovery ccache and post-sync swap
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -Eeuo pipefail
+        if [ "${{ steps.cache_budget.outputs.use_ccache }}" = true ]; then
+          mkdir -p "${RECOVERY_CCACHE_DIR}"
+          ccache --set-config=cache_dir="${RECOVERY_CCACHE_DIR}"
+          ccache --set-config=max_size=1G
+          ccache --set-config=compression=true
+          ccache --set-config=sloppiness=include_file_mtime,time_macros
+          ccache -z
+          echo "RECOVERY_USE_CCACHE=1" >> "${GITHUB_ENV}"
+        else
+          mkdir -p "${RECOVERY_CCACHE_DIR}"
+          echo "RECOVERY_USE_CCACHE=0" >> "${GITHUB_ENV}"
+        fi
         sudo swapoff /swapfile 2>/dev/null || true
         sudo rm -f /swapfile 2>/dev/null || true
         FREE_GB="$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -n1 | tr -dc '0-9')"
+        FREE_GB="${FREE_GB:-0}"
         REQUESTED_GB=15
-        BUILD_RESERVE_GB=8
+        # Preserve 8 GiB for output plus up to 1 GiB for ccache growth.
+        BUILD_RESERVE_GB=9
         SWAP_GB=$((FREE_GB - BUILD_RESERVE_GB))
         [ "${SWAP_GB}" -ge 0 ] || SWAP_GB=0
         [ "${SWAP_GB}" -le "${REQUESTED_GB}" ] || SWAP_GB="${REQUESTED_GB}"
-        echo "Post-sync free=${FREE_GB} GiB; preserving ${BUILD_RESERVE_GB} GiB for output; swap=${SWAP_GB} GiB."
+        echo "Post-sync free=${FREE_GB} GiB; reserve=${BUILD_RESERVE_GB} GiB; recovery swap=${SWAP_GB} GiB; ccache cap=1 GiB."
         if [ "${SWAP_GB}" -gt 0 ]; then
           sudo fallocate -l "${SWAP_GB}G" /swapfile || \
             sudo dd if=/dev/zero of=/swapfile bs=1M count=$((SWAP_GB * 1024)) status=none
@@ -809,9 +855,9 @@ jobs:
           sudo sysctl -w vm.swappiness=10 >/dev/null
           sudo sysctl -w vm.vfs_cache_pressure=50 >/dev/null
         else
-          echo "::warning::No free disk remains for swap; keep all space for image output."
+          echo "::warning::No disk-backed swap fits; keeping free disk for the recovery image."
         fi
-        echo "Recovery swap: ${SWAP_GB} GiB"
+        echo "Recovery cache directory: ${RECOVERY_CCACHE_DIR}"
         df -h "${GITHUB_WORKSPACE}"
         free -h
         swapon --show
@@ -1046,24 +1092,45 @@ jobs:
         DISK_MONITOR_PID=$!
         trap 'kill "$DISK_MONITOR_PID" 2>/dev/null || true; wait "$DISK_MONITOR_PID" 2>/dev/null || true' EXIT
 
-        # Recovery ccache is deliberately disabled: the cache consumes disk
-        # needed by the source tree and image output. Keep Ninja bounded too.
-        export USE_CCACHE=0
-        unset CCACHE_EXEC CCACHE_DIR
-        echo "=== build started $(date -Is); host=$(hostname); jobs=2; FOX_BUILD_TYPE=${FOX_BUILD_TYPE} ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
-        (
-          set -e
-          set -o pipefail
-          lunch twrp_${N}-eng || lunch fox_${N}-eng
-          mka -j2 adbd ${BUILD_TARGET}image
-        ) 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
-        RC=${PIPESTATUS[0]}
-        echo "=== build finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
-        if [ "$RC" -ne 0 ]; then
-          echo "::error::OrangeFox beta build failed (exit $RC)"
-          exit "$RC"
-        fi
-        echo "OrangeFox build succeeded"
+        # Use the restored repo cache only when the post-sync disk budget
+        # approved it; retry without ccache only for a cache/filesystem error.
+        max_attempts=1
+        if [ "${RECOVERY_USE_CCACHE:-0}" = "1" ]; then max_attempts=2; fi
+        attempt=1
+        while [ "$attempt" -le "$max_attempts" ]; do
+          if [ "$attempt" -eq 1 ] && [ "${RECOVERY_USE_CCACHE:-0}" = "1" ]; then
+            export USE_CCACHE=1
+            export CCACHE_DIR="${RECOVERY_CCACHE_DIR}"
+            export CCACHE_EXEC="$(command -v ccache)"
+            echo "== recovery build attempt 1 (ccache on) =="
+          else
+            export USE_CCACHE=0
+            unset CCACHE_DIR CCACHE_EXEC
+            echo "== recovery build attempt ${attempt} (ccache off) =="
+          fi
+          echo "=== build started $(date -Is); host=$(hostname); jobs=2; FOX_BUILD_TYPE=${FOX_BUILD_TYPE} ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
+          (
+            set -e
+            set -o pipefail
+            lunch twrp_${N}-eng || lunch fox_${N}-eng
+            mka -j2 adbd ${BUILD_TARGET}image
+          ) 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
+          RC=${PIPESTATUS[0]}
+          echo "=== build attempt ${attempt} finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
+          if [ "$RC" -eq 0 ]; then
+            echo "OrangeFox build succeeded"
+            break
+          fi
+          if [ "$attempt" -eq 1 ] && [ "${RECOVERY_USE_CCACHE:-0}" = "1" ] && grep -qE "ccache: error|Read-only file system" "${GITHUB_WORKSPACE}/build.log"; then
+            echo "::warning::ccache filesystem error; retrying once with ccache disabled."
+            ccache -C || true
+            echo "RECOVERY_USE_CCACHE=0" >> "${GITHUB_ENV}"
+            attempt=2
+          else
+            echo "::error::OrangeFox build failed (exit $RC)"
+            exit "$RC"
+          fi
+        done
 
     - name: 🚨 Recovery build failure diagnostics
       if: steps.orangefox.outcome == 'failure' && inputs.BUILD_MODE != 'kernel-only'
@@ -1101,6 +1168,19 @@ jobs:
         else
           echo "No product output directory was created ($OUT)"
         fi
+
+    - name: 📈 Recovery ccache stats
+      if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_USE_CCACHE == '1'
+      continue-on-error: true
+      run: CCACHE_DIR="${RECOVERY_CCACHE_DIR}" ccache -s
+
+    - name: 💾 Save recovery ccache
+      if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_USE_CCACHE == '1'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.RECOVERY_CCACHE_DIR }}
+        key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
 
     - name: 📦 Collect artifacts
       if: always()
