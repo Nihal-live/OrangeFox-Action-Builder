@@ -162,8 +162,10 @@ jobs:
   kernel:
     name: 🧩 Build Erabous kernel with Yuki FT8756
     uses: Nihal-live/OrangeFox-Action-Builder/.github/workflows/OrangeFox-Compile.yml@main
+    # Inherit the caller's contents: write grant: the reusable workflow's
+    # skipped recovery job declares write permission for optional releases.
     permissions:
-      contents: read
+      contents: write
     with:
       BUILD_MODE: kernel-only
       DEVICE_NAME: miatoll
