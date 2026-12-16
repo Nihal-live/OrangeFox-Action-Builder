@@ -782,6 +782,18 @@ jobs:
         cd "${FOX_DIR}"
         df -hT "${FOX_DIR}" | tee -a "${LOG}"
 
+        if [ "${{ inputs.MANIFEST_BRANCH }}" = 12.1 ]; then
+          # OrangeFox has no fox_12.1 branch in OrangeFox/Manifest. Its
+          # supported 12.1 setup uses the minimal TWRP manifest plus the
+          # OrangeFox sync script to patch in the recovery/vendor sources.
+          SYNC_DIR="${RUNNER_TEMP}/orangefox-sync"
+          git clone --depth=1 --branch master https://gitlab.com/OrangeFox/sync.git "${SYNC_DIR}" 2>&1 | tee -a "${LOG}"
+          cd "${SYNC_DIR}"
+          ./orangefox_sync.sh --branch 12.1 --path "${FOX_DIR}" 2>&1 | tee -a "${LOG}"
+          cd "${FOX_DIR}"
+          echo "OrangeFox R12.1 setup completed via official sync script." | tee -a "${LOG}"
+          df -hT "${FOX_DIR}" | tee -a "${LOG}"
+        else
         # Keep the upstream manifest shallow. The tested selective trim applies
         # only to Fox 16; leave other branch manifests unmodified.
         repo init --depth=1 --no-clone-bundle --repo-rev=stable \
@@ -866,6 +878,7 @@ jobs:
         echo "Manifest sync completed successfully; tree size and disk headroom:" | tee -a "${LOG}"
         du -sh "${FOX_DIR}" "${FOX_DIR}/.repo" 2>/dev/null | tee -a "${LOG}" || true
         df -hT "${FOX_DIR}" | tee -a "${LOG}"
+        fi
 
     - name: 🧹 Reclaim manifest metadata before restoring recovery cache
       if: inputs.BUILD_MODE != 'kernel-only'
