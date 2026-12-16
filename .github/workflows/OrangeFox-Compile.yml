@@ -1,4 +1,4 @@
-name: 🦊 OrangeFox Beta · miatoll · fox_16.0
+name: 🦊 OrangeFox Beta · miatoll · fox_12.1
 
 # Credits to:
 # https://github.com/TeamWin
@@ -31,10 +31,10 @@ on:
       MANIFEST_BRANCH:
         description: 'OrangeFox Manifest Branch'
         required: true
-        default: '16.0'
+        default: '12.1'
         type: choice
         options:
-        - 16.0
+        - 12.1
       DEVICE_TREE:
         description: 'OrangeFox Device Tree'
         required: true
@@ -42,7 +42,7 @@ on:
       DEVICE_TREE_BRANCH:
         description: 'OrangeFox Device Tree Branch (verify in the "Check device tree branches" step log)'
         required: true
-        default: 'fox_16.0'
+        default: 'fox_12.1'
       DEVICE_PATH:
         description: 'Specify your Device Path'
         required: true
@@ -77,7 +77,7 @@ on:
         required: false
         default: ''
       FOX_BUILD_TYPE:
-        description: 'Build channel; Beta uses the newer fox_16.0 preview source'
+        description: 'Build channel for the selected OrangeFox source branch'
         required: true
         default: 'Beta'
         type: choice
@@ -98,9 +98,9 @@ on:
   workflow_call:
     inputs:
       BUILD_MODE: { type: string, required: false, default: 'full' }
-      MANIFEST_BRANCH: { type: string, required: false, default: '16.0' }
+      MANIFEST_BRANCH: { type: string, required: false, default: '12.1' }
       DEVICE_TREE: { type: string, required: false, default: 'https://gitlab.com/OrangeFox/device/miatoll.git' }
-      DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_16.0' }
+      DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_12.1' }
       DEVICE_PATH: { type: string, required: false, default: 'device/xiaomi/miatoll' }
       DEVICE_NAME: { type: string, required: false, default: 'miatoll' }
       KERNEL_REPO: { type: string, required: false, default: 'https://github.com/Nihal-live/Erabous_Kernel.git' }
@@ -705,7 +705,7 @@ jobs:
         echo "RECOVERY_SWAP_FILE=${RECOVERY_SWAP_FILE}" >> "${GITHUB_ENV}"
         echo "Disk after cleanup: /=${ROOT_FREE:-0} GiB; /mnt=${MNT_FREE:-0} GiB separate=${MNT_SEPARATE}; source=${FOX_SRC}"
         if [ "${AVAILABLE_GB}" -lt 50 ]; then
-          echo "::error::Only ${AVAILABLE_GB} GiB available for the shallow Fox 16 source tree; stopping before a partial sync."
+          echo "::error::Only ${AVAILABLE_GB} GiB available for the shallow OrangeFox source tree; stopping before a partial sync."
           df -hT / /mnt || true
           sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -30 || true
           exit 1
@@ -772,7 +772,7 @@ jobs:
         fi
 
     - name: 📋 Set-up shallow, trimmed Manifest
-      if: inputs.MANIFEST_BRANCH == '16.0' && inputs.BUILD_MODE != 'kernel-only'
+      if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
         LOG="${GITHUB_WORKSPACE}/manifest_sync.log"
@@ -782,10 +782,11 @@ jobs:
         cd "${FOX_DIR}"
         df -hT "${FOX_DIR}" | tee -a "${LOG}"
 
-        # Keep the upstream manifest shallow and remove only unrelated trees
-        # and optional web/NAS extras; retain Android clang and fox-rust.
+        # Keep the upstream manifest shallow. The tested selective trim applies
+        # only to Fox 16; leave other branch manifests unmodified.
         repo init --depth=1 --no-clone-bundle --repo-rev=stable \
           -u https://gitlab.com/OrangeFox/Manifest.git -b "${REPO_BRANCH}" 2>&1 | tee -a "${LOG}"
+        if [ "${{ inputs.MANIFEST_BRANCH }}" = 16.0 ]; then
         TRIM_FILE="${FOX_DIR}/.repo/local_manifests/00-ci-trim.xml"
         mkdir -p "$(dirname "${TRIM_FILE}")"
         cat > "${TRIM_FILE}" <<'XML'
@@ -806,6 +807,9 @@ jobs:
         XML
         echo "Manifest branch=${REPO_BRANCH}; shallow depth=1; optional projects trimmed." | tee -a "${LOG}"
         cat "${TRIM_FILE}" | tee -a "${LOG}"
+        else
+          echo "Manifest branch=${REPO_BRANCH}; shallow sync, no project trimming." | tee -a "${LOG}"
+        fi
 
         sync_rc=1
         for attempt in 1 2; do

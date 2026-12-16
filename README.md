@@ -1,12 +1,12 @@
 # OrangeFox Beta Builder — miatoll
 
-This repository uses Nihal-live's OrangeFox Builder and Yuki FT8756 touchscreen port, configured for the newer OrangeFox `fox_16.0` source line and a Beta build.
+This repository uses Nihal-live's OrangeFox Builder and Yuki FT8756 touchscreen port, configured for OrangeFox R12.1 (`fox_12.1`) and a Beta build.
 
 ## Run a build
 
 1. Open **Actions → OrangeFox - Build → Run workflow**.
 2. Keep `BUILD_MODE` as `full` to build the Erabous + Yuki FT8756 kernel and recovery.
-3. The defaults use manifest version `16.0`, the upstream OrangeFox miatoll device tree at `OrangeFox/device/miatoll` (`fox_16.0`), `FOX_BUILD_TYPE=Beta`, and the Erabous kernel `main` branch.
+3. The defaults use OrangeFox R12.1 manifest version `12.1`, the upstream OrangeFox miatoll device tree at `OrangeFox/device/miatoll` (`fox_12.1`), `FOX_BUILD_TYPE=Beta`, and the Erabous kernel `main` branch.
 4. The default `RELEASE` option is off. Workflow artifacts are uploaded after the build; turn it on only when a GitHub Release is intended.
 
 ## Resource safeguards
@@ -24,4 +24,4 @@ The kernel build applies the maintained Yuki FT8756 port from `ports/yuki-touchs
 
 ## Important
 
-This is an unofficial Beta build. The branch is Android 16 (`fox_16.0`); `FOX_BUILD_TYPE=Beta` marks the build channel. Test boot, touch, decryption, and flashing on the target device before treating a build as release-ready.
+This is an unofficial Beta build. The target is OrangeFox R12.1 (`fox_12.1`); `FOX_BUILD_TYPE=Beta` marks the build channel. Test boot, touch, decryption, and flashing on the target device before treating a build as release-ready.
