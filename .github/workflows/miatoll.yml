@@ -780,7 +780,9 @@ jobs:
             external/libncurses
           )
           if [[ "${MANIFEST_BRANCH}" == 12.1 ]]; then
-            REQUIRED+=(external/foxcli external/rust/android-crates-io prebuilts/tools-lineage platform/prebuilts/clang/host/linux-x86)
+            # The official R12.1 helper syncs the legacy TWRP base; foxcli and
+            # Rust/Clang project paths used by newer manifests are not present.
+            REQUIRED+=(prebuilts/tools-lineage)
           else
             REQUIRED+=(external/foxcli external/rust/android-crates-io external/ntfs-3g prebuilts/tools-lineage)
           fi
@@ -790,7 +792,7 @@ jobs:
           done
           if [ "${#MISSING[@]}" -gt 0 ]; then
             echo "::error::Manifest is missing required projects: ${MISSING[*]}"
-            echo "         If you used trim_manifest=aggressive, re-run with reference-only."
+            echo "         Check the source-version project layout and the selected manifest trim profile."
             exit 1
           fi
           echo "✔ all required projects present ($(echo "${#REQUIRED[@]}") checked)"
