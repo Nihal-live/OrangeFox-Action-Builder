@@ -67,7 +67,7 @@ on:
         default: true
       stall_timeout_min:
         description: "🐶 Kill compile after this many silent minutes (0 = off)"
-        type: number
+        type: string
         required: false
         default: 45
       device_tree_repo:
@@ -143,12 +143,12 @@ on:
         default: false
       swap_size_gb:
         description: "Swap file size in GB (OOM guard)"
-        type: number
+        type: string
         required: true
         default: 15
       make_jobs:
         description: "🔢 Jobs when all-cores is OFF"
-        type: number
+        type: string
         required: false
         default: 2
       runner_label:
@@ -973,6 +973,30 @@ jobs:
           rm -rf "${UI_DEST}"
           mv "${UI_CLONE}" "${UI_DEST}"
           echo "Using mirrored recovery source ${UI_REPO}@${UI_BRANCH} ($(git -C "${UI_DEST}" rev-parse --short HEAD))."
+
+      - name: 🔐 Keep Keymaster running after decryption (optional)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "${SRC_DIR}"
+          mapfile -d '' -t FILES < <(find vendor/ device/ -maxdepth 6 -name 'init.recovery.qcom_decrypt*.rc' -print0 2>/dev/null || true)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::warning::init.recovery.qcom_decrypt*.rc not found; skipping Keymaster keep-alive patch."
+            exit 0
+          fi
+
+          PATCHED=0
+          for f in "${FILES[@]}"; do
+            if grep -Eq '^[[:space:]]*stop[[:space:]]+(keymaster|gatekeeper)' "${f}"; then
+              sed -i -E 's/^([[:space:]]*)(stop[[:space:]]+(keymaster|gatekeeper).*)/\1# \2/g' "${f}"
+              echo "Patched ${f}"
+              PATCHED=1
+            fi
+          done
+
+          if [ "${PATCHED}" -eq 0 ]; then
+            echo "::warning::No 'stop keymaster/gatekeeper' lines found to patch; continuing build."
+          fi
 
       - name: 💉 9. Inject kernel
         if: (inputs.run_type == 'full' || inputs.run_type == 'recovery-only') && (inputs.kernel_source_mode == 'build-source' || (inputs.kernel_source_mode == 'previous-run' && inputs.kernel_run_id != ''))
