@@ -69,7 +69,7 @@ on:
         description: "🐶 Kill compile after this many silent minutes (0 = off)"
         type: string
         required: false
-        default: 45
+        default: "45"
       device_tree_repo:
         description: "🌳 Device tree URL"
         type: string
@@ -145,12 +145,12 @@ on:
         description: "Swap file size in GB (OOM guard)"
         type: string
         required: true
-        default: 15
+        default: "15"
       make_jobs:
         description: "🔢 Jobs when all-cores is OFF"
         type: string
         required: false
-        default: 2
+        default: "2"
       runner_label:
         description: "Runner image (ubuntu-24.04 recommended; ubuntu-22.04 fallback)"
         type: string
