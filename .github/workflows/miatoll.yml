@@ -203,9 +203,9 @@ jobs:
     name: 🧠 Build kernel
     if: inputs.run_type == 'kernel-only' || ((inputs.run_type == 'full' || inputs.run_type == 'recovery-only') && inputs.kernel_source_mode == 'build-source')
     uses: Nihal-live/OrangeFox-Action-Builder/.github/workflows/OrangeFox-Compile.yml@main
-    # Inherit the caller's contents: write grant: the reusable workflow's
-    # skipped recovery job declares write permission for optional releases.
+    # Match the reusable workflow's declared scopes (kernel build and cache repair).
     permissions:
+      actions: read
       contents: write
     with:
       BUILD_MODE: kernel-only
