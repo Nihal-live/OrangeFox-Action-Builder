@@ -652,7 +652,11 @@ jobs:
             SYNC_DIR="${RUNNER_TEMP}/orangefox-sync"
             git clone --depth=1 --branch master \
               https://github.com/OrangeFox-mirror/sync.git "${SYNC_DIR}"
-            "${SYNC_DIR}/orangefox_sync.sh" --source github --branch 12.1 --path "${SRC_DIR}"
+            # The helper resolves patches/ relative to its own checkout, while
+            # --path points repo sync at the actual Android source directory.
+            cd "${SYNC_DIR}"
+            ./orangefox_sync.sh --source github --branch 12.1 --path "${SRC_DIR}"
+            cd "${SRC_DIR}"
             echo "::notice::OrangeFox R12.1 source synced through the official helper; manifest trimming is not applied in this mode."
             echo "TRIM_MANIFEST=none" >> "${GITHUB_ENV}"
             du -sh . .repo 2>/dev/null || true
