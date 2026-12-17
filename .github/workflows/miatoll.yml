@@ -481,7 +481,7 @@ jobs:
 
           # Hard requirements — a failure here aborts the job.
           REQUIRED=(
-            aria2 bc bison build-essential cpio curl flex
+            aria2 bc bison build-essential ccache cpio curl flex
             g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick
             jq lib32z1-dev libc6-dev-i386 libelf-dev libgl1-mesa-dev
             liblz4-tool libncurses-dev libssl-dev libx11-dev libxml2
@@ -634,7 +634,7 @@ jobs:
 
           # No source or compiler cache is staged on this disk. The source is
           # fetched shallowly on each hosted run; build output stays in OUT_DIR.
-          echo "::notice::Source-tree and compiler caches are disabled; no full-checkout copy will consume runner disk."
+          echo "::notice::Full source-tree caches are disabled; bounded recovery ccache is enabled later only if disk headroom allows."
 
           # ---- Use Gerrit's tracking `stable` branch for git-repo. A tag pin
           #      is detached and makes repo warn that it cannot receive updates;
@@ -1192,6 +1192,57 @@ jobs:
           } >> "${GITHUB_ENV}"
 
       # =========================================================================
+      - name: 📊 Check recovery ccache disk budget
+        id: ccache_budget
+        run: |
+          set -euo pipefail
+          CCACHE_PATH="/home/runner/.ccache-recovery"
+          mkdir -p "${CCACHE_PATH}"
+          SRC_FREE_GB="$(df -BG --output=avail "${SRC_DIR}" | tail -n1 | tr -dc '0-9')"
+          CACHE_FREE_GB="$(df -BG --output=avail "${CCACHE_PATH}" | tail -n1 | tr -dc '0-9')"
+          SRC_FS="$(df --output=source "${SRC_DIR}" | tail -n1 | xargs)"
+          CACHE_FS="$(df --output=source "${CCACHE_PATH}" | tail -n1 | xargs)"
+          SRC_FREE_GB="${SRC_FREE_GB:-0}"
+          CACHE_FREE_GB="${CACHE_FREE_GB:-0}"
+          if [[ "${SRC_FS}" == "${CACHE_FS}" ]]; then
+            ENABLED=false
+            if [[ "${SRC_FREE_GB}" -ge 12 ]]; then ENABLED=true; fi
+          else
+            ENABLED=false
+            if [[ "${SRC_FREE_GB}" -ge 8 && "${CACHE_FREE_GB}" -ge 4 ]]; then ENABLED=true; fi
+          fi
+          echo "enabled=${ENABLED}" >> "${GITHUB_OUTPUT}"
+          echo "Recovery ccache: enabled=${ENABLED}; source free=${SRC_FREE_GB} GiB, cache free=${CACHE_FREE_GB} GiB; cap=2 GiB."
+
+      - name: ♻️ Restore recovery ccache
+        if: steps.ccache_budget.outputs.enabled == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: /home/runner/.ccache-recovery
+          key: recovery-ccache-${{ inputs.device_codename }}-${{ inputs.manifest_branch }}-v1-${{ github.run_id }}
+          restore-keys: |
+            recovery-ccache-${{ inputs.device_codename }}-${{ inputs.manifest_branch }}-v1-
+
+      - name: ⚙️ Configure recovery ccache
+        id: ccache_config
+        env:
+          CACHE_ENABLED: ${{ steps.ccache_budget.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          if [[ "${CACHE_ENABLED}" == "true" ]]; then
+            mkdir -p /home/runner/.ccache-recovery "${RUNNER_TEMP}/ccache-tmp"
+            ccache --set-config=cache_dir=/home/runner/.ccache-recovery
+            ccache --set-config=max_size=2G
+            ccache --set-config=compression=true
+            ccache --set-config=sloppiness=include_file_mtime,time_macros
+            ccache -z
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+            echo "Recovery ccache configured (2 GiB cap)."
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::Skipping recovery ccache because available disk headroom is below the safe threshold."
+          fi
+
       # SECTION D — COMPILE
       # =========================================================================
       - name: 🔨 11. Compile ${{ inputs.build_target }}
@@ -1207,9 +1258,23 @@ jobs:
           STALL_MIN: ${{ inputs.stall_timeout_min }}
           MAINTAINER_VAR: ${{ vars.OF_MAINTAINER }}
           BUILD_TYPE: ${{ inputs.fox_build_type }}
+          CCACHE_ENABLED: ${{ steps.ccache_config.outputs.enabled }}
+          CCACHE_DIR: /home/runner/.ccache-recovery
         run: |
           set -euo pipefail
           cd "${SRC_DIR}"
+
+          if [[ "${CCACHE_ENABLED}" == "true" ]]; then
+            export USE_CCACHE=1 CCACHE_DIR="${CCACHE_DIR}"
+            export CCACHE_EXEC="$(command -v ccache)"
+            export CCACHE_TEMPDIR="${RUNNER_TEMP}/ccache-tmp"
+            mkdir -p "${CCACHE_TEMPDIR}"
+            echo "Recovery ccache enabled at ${CCACHE_DIR}."
+          else
+            export USE_CCACHE=0
+            unset CCACHE_DIR CCACHE_EXEC CCACHE_TEMPDIR
+            echo "Recovery ccache is disabled for this run."
+          fi
 
           export FOX_BUILD_DEVICE="${DEVICE_INPUT}"
           export FOX_BUILD_TYPE="${BUILD_TYPE}"
@@ -1352,6 +1417,20 @@ jobs:
           echo "::endgroup::"
 
       # =========================================================================
+      - name: 📊 Recovery ccache stats
+        if: always() && steps.ccache_config.outputs.enabled == 'true'
+        continue-on-error: true
+        env:
+          CCACHE_DIR: /home/runner/.ccache-recovery
+        run: ccache -s
+
+      - name: 💾 Save recovery ccache
+        if: always() && !cancelled() && steps.ccache_config.outputs.enabled == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: /home/runner/.ccache-recovery
+          key: recovery-ccache-${{ inputs.device_codename }}-${{ inputs.manifest_branch }}-v1-${{ github.run_id }}
+
       # SECTION E — PACKAGE, CHECKSUMS, RELEASE NOTES
       # =========================================================================
       - name: 📦 12. Package files and checksums
