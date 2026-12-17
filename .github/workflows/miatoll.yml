@@ -1341,7 +1341,7 @@ jobs:
           {
             echo "OrangeFox miatoll build provenance"
             echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            echo "Manifest: OrangeFox R12.1; sync helper sourced official bootable/recovery"
+            echo "Manifest: OrangeFox R12.1; sync helper commit=${SYNC_HELPER_SHA}; official bootable/recovery source"
             echo "Recovery source: ${RECOVERY_REMOTE} @ ${RECOVERY_SHA}"
             echo "Device tree: ${TREE_REPO} branch=${TREE_BRANCH} commit=${TREE_SHA}"
             echo "Kernel selection: ${KERNEL_KIND}"
