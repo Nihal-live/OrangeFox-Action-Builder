@@ -895,8 +895,8 @@ jobs:
         df -hT "${FOX_DIR}" | tee -a "${LOG}"
         fi
 
-    - name: 🎨 Apply rounded modern recovery icons
-      if: inputs.BUILD_MODE != 'kernel-only'
+    - name: 🎨 Apply rounded modern recovery icons (temporarily disabled)
+      if: ${{ false }}
       run: |
         set -Eeuo pipefail
         bash "${GITHUB_WORKSPACE}/scripts/round-recovery-icons.sh" \
