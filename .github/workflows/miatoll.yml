@@ -74,12 +74,12 @@ on:
         description: "🌳 Device tree URL"
         type: string
         required: true
-        default: "https://gitlab.com/OrangeFox/device/miatoll.git"
+        default: "https://github.com/Nihal-live/Ofox_Builder_miatoll.git"
       device_tree_branch:
-        description: "Upstream OrangeFox miatoll device-tree branch"
+        description: "Your R12.1 miatoll device-tree branch"
         type: string
         required: true
-        default: "fox_12.1"
+        default: "dt-fox_12.1"
       device_codename:
         description: "Device codename (device/xiaomi/<codename>, out/target/product/<codename>)"
         type: string
@@ -228,8 +228,8 @@ jobs:
             echo "::error::This workflow builds OrangeFox R12.1 only."
             exit 1
           fi
-          if [[ "${TREE_BRANCH}" != fox_12.1 ]]; then
-            echo "::error::This test build uses the upstream OrangeFox miatoll tree branch fox_12.1."
+          if [[ "${TREE_BRANCH}" != dt-fox_12.1 ]]; then
+            echo "::error::The proven R12.1 workflow requires your device-tree branch dt-fox_12.1."
             exit 1
           fi
           if [[ "${TRIM_MANIFEST}" != none ]]; then
@@ -844,15 +844,25 @@ jobs:
             done
           fi
 
-      # Keep the original R12.1 bootable/recovery project from the OrangeFox
-      # sync helper. Do not replace it with a forked UI repository.
-      - name: 🔎 Record original recovery source revision
+      - name: 🦊 8b. Use your R12.1 Recovery UI source
         env:
-          SRC_DIR: ${{ env.SRC_DIR }}
+          UI_REPO: ${{ inputs.device_tree_repo }}
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
         run: |
           set -euo pipefail
-          cd "${SRC_DIR}/bootable/recovery"
-          echo "Original R12.1 recovery source: $(git remote get-url origin) @ $(git rev-parse HEAD)"
+          [[ "${MANIFEST_BRANCH}" == "12.1" ]] || { echo "::error::Only your R12.1 UI source is supported."; exit 1; }
+          UI_BRANCH=ui-fox_12.1
+          UI_CLONE="${RUNNER_TEMP}/orangefox-recovery-ui"
+          UI_DEST="${SRC_DIR}/bootable/recovery"
+          rm -rf "${UI_CLONE}"
+          git clone --depth=1 --single-branch --branch "${UI_BRANCH}" "${UI_REPO}" "${UI_CLONE}"
+          git -C "${UI_CLONE}" lfs pull >/dev/null 2>&1 || true
+          [ -f "${UI_CLONE}/Android.bp" ] || [ -f "${UI_CLONE}/Android.mk" ] || {
+            echo "::error::${UI_BRANCH} does not look like a bootable/recovery source branch"; exit 1;
+          }
+          rm -rf "${UI_DEST}"
+          mv "${UI_CLONE}" "${UI_DEST}"
+          echo "Using your Recovery UI ${UI_REPO}@${UI_BRANCH} ($(git -C "${UI_DEST}" rev-parse HEAD))."
 
       - name: 🔐 Keep Keymaster running after decryption (optional)
         continue-on-error: true
@@ -1341,8 +1351,8 @@ jobs:
           {
             echo "OrangeFox miatoll build provenance"
             echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            echo "Manifest: OrangeFox R12.1; sync helper commit=${SYNC_HELPER_SHA}; official bootable/recovery source"
-            echo "Recovery source: ${RECOVERY_REMOTE} @ ${RECOVERY_SHA}"
+            echo "Manifest/base: original OrangeFox R12.1 via sync helper commit=${SYNC_HELPER_SHA}"
+            echo "Recovery UI source: your Ofox_Builder_miatoll ui-fox_12.1 ${RECOVERY_REMOTE} commit=${RECOVERY_SHA}"
             echo "Device tree: ${TREE_REPO} branch=${TREE_BRANCH} commit=${TREE_SHA}"
             echo "Kernel selection: ${KERNEL_KIND}"
             echo "Kernel source: ${KERNEL_SOURCE}"
