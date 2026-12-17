@@ -645,6 +645,22 @@ jobs:
             sudo install -m 0755 "${REPO_BASE}/repo" /usr/local/bin/repo || true
           fi
 
+          # OrangeFox R12.1 is not a branch of OrangeFox/Manifest. Use the
+          # project's supported sync helper, which initializes the TWRP base,
+          # applies the OrangeFox manifest changes, and clones the 12.1 sources.
+          if [[ "${MANIFEST_BRANCH}" == "12.1" ]]; then
+            SYNC_DIR="${RUNNER_TEMP}/orangefox-sync"
+            git clone --depth=1 --branch master \
+              https://github.com/OrangeFox-mirror/sync.git "${SYNC_DIR}"
+            "${SYNC_DIR}/orangefox_sync.sh" --source github --branch 12.1 --path "${SRC_DIR}"
+            echo "::notice::OrangeFox R12.1 source synced through the official helper; manifest trimming is not applied in this mode."
+            echo "TRIM_MANIFEST=none" >> "${GITHUB_ENV}"
+            du -sh . .repo 2>/dev/null || true
+            df -hT "${SRC_DIR}"
+            echo "sync_ok=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
           # `repo init --depth=1` makes every project a shallow clone, which
           # keeps .repo small. `stable` tracks upstream updates and avoids the
           # detached-tag warning shown in the run log.
