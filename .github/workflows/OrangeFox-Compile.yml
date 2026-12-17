@@ -166,8 +166,8 @@ jobs:
     - name: 📥 Fetch Yuki FT8756 kernel port helper
       run: |
         set -Eeuo pipefail
-        git clone --depth=1 --branch main \\
-          https://github.com/Nihal-live/OrangeFox-Action-Builder.git \\
+        git clone --depth=1 --branch main \
+          https://github.com/Nihal-live/OrangeFox-Action-Builder.git \
           "${RUNNER_TEMP}/orangefox-builder-support"
         test -x "${RUNNER_TEMP}/${TOUCHSCREEN_PORT_INSTALLER}"
 
