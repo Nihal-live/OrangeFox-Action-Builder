@@ -38,11 +38,11 @@ on:
       DEVICE_TREE:
         description: 'OrangeFox Device Tree'
         required: true
-        default: 'https://gitlab.com/OrangeFox/device/miatoll.git'
+        default: 'https://github.com/Nihal-live/Ofox_Builder_miatoll.git'
       DEVICE_TREE_BRANCH:
-        description: 'OrangeFox Device Tree Branch (verify in the "Check device tree branches" step log)'
+        description: 'Your R12.1 miatoll device-tree branch'
         required: true
-        default: 'fox_12.1'
+        default: 'dt-fox_12.1'
       DEVICE_PATH:
         description: 'Specify your Device Path'
         required: true
@@ -1038,6 +1038,24 @@ jobs:
         cd "${{ inputs.DEVICE_PATH }}"
         echo "COMMIT_ID=$(git rev-parse HEAD)" >> $GITHUB_ENV
         git log -1 --oneline
+
+    - name: 🦊 Use your R12.1 Recovery UI source
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -Eeuo pipefail
+        UI_REPO='https://github.com/Nihal-live/Ofox_Builder_miatoll.git'
+        UI_BRANCH='ui-fox_12.1'
+        UI_CLONE="${RUNNER_TEMP}/orangefox-recovery-ui"
+        UI_DEST="${FOX_DIR}/bootable/recovery"
+        git clone --depth=1 --single-branch --branch "${UI_BRANCH}" "${UI_REPO}" "${UI_CLONE}"
+        git -C "${UI_CLONE}" lfs pull >/dev/null 2>&1 || true
+        if [ ! -f "${UI_CLONE}/Android.bp" ] && [ ! -f "${UI_CLONE}/Android.mk" ]; then
+          echo "::error::${UI_BRANCH} does not contain Android.bp or Android.mk"
+          exit 1
+        fi
+        rm -rf "${UI_DEST}"
+        mv "${UI_CLONE}" "${UI_DEST}"
+        echo "Recovery UI: ${UI_REPO}@${UI_BRANCH} commit=$(git -C "${UI_DEST}" rev-parse HEAD)"
 
     # ------------------------------------------------------------------
     # full mode        -> freshly built kernel wins (KERNEL_ZIP ignored)
