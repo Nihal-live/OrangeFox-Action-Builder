@@ -1,4 +1,4 @@
-name: 🦊 OrangeFox Beta · miatoll · fox_16.0
+name: 🦊 OrangeFox Beta · miatoll · fox_12.1
 
 # Credits to:
 # https://github.com/TeamWin
@@ -31,18 +31,18 @@ on:
       MANIFEST_BRANCH:
         description: 'OrangeFox Manifest Branch'
         required: true
-        default: '16.0'
+        default: '12.1'
         type: choice
         options:
-        - 16.0
+        - 12.1
       DEVICE_TREE:
         description: 'OrangeFox Device Tree'
         required: true
-        default: 'https://github.com/One4Lots/device_xiaomi_miatoll.git'
+        default: 'https://gitlab.com/OrangeFox/device/miatoll.git'
       DEVICE_TREE_BRANCH:
         description: 'OrangeFox Device Tree Branch (verify in the "Check device tree branches" step log)'
         required: true
-        default: 'fox_16.0'
+        default: 'fox_12.1'
       DEVICE_PATH:
         description: 'Specify your Device Path'
         required: true
@@ -77,7 +77,7 @@ on:
         required: false
         default: ''
       FOX_BUILD_TYPE:
-        description: 'Build channel; Beta uses the newer fox_16.0 preview source'
+        description: 'Build channel for the selected OrangeFox source branch'
         required: true
         default: 'Beta'
         type: choice
@@ -98,9 +98,9 @@ on:
   workflow_call:
     inputs:
       BUILD_MODE: { type: string, required: false, default: 'full' }
-      MANIFEST_BRANCH: { type: string, required: false, default: '16.0' }
-      DEVICE_TREE: { type: string, required: false, default: 'https://github.com/One4Lots/device_xiaomi_miatoll.git' }
-      DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_16.0' }
+      MANIFEST_BRANCH: { type: string, required: false, default: '12.1' }
+      DEVICE_TREE: { type: string, required: false, default: 'https://gitlab.com/OrangeFox/device/miatoll.git' }
+      DEVICE_TREE_BRANCH: { type: string, required: false, default: 'fox_12.1' }
       DEVICE_PATH: { type: string, required: false, default: 'device/xiaomi/miatoll' }
       DEVICE_NAME: { type: string, required: false, default: 'miatoll' }
       KERNEL_REPO: { type: string, required: false, default: 'https://github.com/Nihal-live/Erabous_Kernel.git' }
@@ -137,7 +137,7 @@ env:
   NEUTRON_DIR: /home/runner/neutron-clang
   KERNEL_DEFCONFIG: vendor/xiaomi/miatoll_defconfig
   # Source port applied on the Imperial-X base before its build.
-  TOUCHSCREEN_PORT_INSTALLER: ports/yuki-touchscreen/install.sh
+  TOUCHSCREEN_PORT_INSTALLER: orangefox-builder-support/ports/yuki-touchscreen/install.sh
   # No extra ad-hoc patches: driver provenance and port are tracked under ports/.
   PATCH_DIR: ''
   # Was an input before; change to boot / vendorboot if needed
@@ -145,7 +145,7 @@ env:
   # ------------------------------------------------------------------
   # Keep kernel and recovery ccache in separate dirs/keys: their object sets
   # are unrelated, so sharing one cache would just thrash hit rates. Recovery
-  # ccache is conditional on disk headroom and capped at 1 GiB.
+  # Recovery ccache grows to the safe free-space budget after sync and swap.
   KERNEL_CCACHE_DIR: /home/runner/.ccache-kernel
 
 jobs:
@@ -155,11 +155,21 @@ jobs:
     # Neutron Clang 24 requires GLIBC 2.38; Ubuntu 22.04 ships older GLIBC.
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     permissions:
       contents: read
     steps:
     - name: 📥 Checkout
       uses: actions/checkout@v4
+
+    - name: 📥 Fetch Yuki FT8756 kernel port helper
+      run: |
+        set -Eeuo pipefail
+        git clone --depth=1 --branch main \\
+          https://github.com/Nihal-live/OrangeFox-Action-Builder.git \\
+          "${RUNNER_TEMP}/orangefox-builder-support"
+        test -x "${RUNNER_TEMP}/${TOUCHSCREEN_PORT_INSTALLER}"
 
     - name: 🧹 Fast clean-up (parallel)
       run: |
@@ -303,13 +313,18 @@ jobs:
         export PATH="$CCACHE_BIN_DIR:$PATH"
         ccache -z
 
-        git clone --depth 1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" "${GITHUB_WORKSPACE}/kernel_src"
+        if [[ "${KERNEL_REPO%.git}" == "https://github.com/${GITHUB_REPOSITORY}" ]]; then
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" "${GITHUB_WORKSPACE}/kernel_src"
+        else
+          git clone --depth 1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" "${GITHUB_WORKSPACE}/kernel_src"
+        fi
         cd "${GITHUB_WORKSPACE}/kernel_src"
         git log -1 --oneline
 
         # Overlay the complete pinned Yuki FT8756 driver and only its required
         # LCT helper services onto Imperial-X. Keep the rest of Imperial-X.
-        bash "${GITHUB_WORKSPACE}/${TOUCHSCREEN_PORT_INSTALLER}" "$PWD"
+        bash "${RUNNER_TEMP}/${TOUCHSCREEN_PORT_INSTALLER}" "$PWD"
 
         # ---- apply optional patches ----
         if [ -n "$PATCH_DIR" ]; then
@@ -675,10 +690,44 @@ jobs:
           sudo rm -rf "$d" &
         done
         wait
+        sudo systemctl stop systemd-oomd systemd-oomd.socket docker.socket docker containerd 2>/dev/null || true
         sudo docker system prune -af --volumes 2>/dev/null || true
+        PURGE_CANDIDATES=(firefox firefox-esr google-chrome-stable microsoft-edge-stable powershell azure-cli mono-complete mono-devel r-base r-base-core julia default-jre default-jdk ant gradle php-cli ruby-full dotnet-sdk-6.0 dotnet-sdk-7.0 dotnet-sdk-8.0)
+        PRESENT=()
+        for pkg in "${PURGE_CANDIDATES[@]}"; do dpkg -s "$pkg" >/dev/null 2>&1 && PRESENT+=("$pkg"); done
+        if [ "${#PRESENT[@]}" -gt 0 ]; then sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "${PRESENT[@]}" >/dev/null 2>&1 || true; fi
+        sudo apt-get autoremove -y -qq >/dev/null 2>&1 || true
         sudo apt-get clean
-        sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
-        df -h /
+        sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/* /var/crash/* 2>/dev/null || true
+        ROOT_FREE="$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')"
+        MNT_FREE=0
+        MNT_SEPARATE=0
+        if mountpoint -q /mnt 2>/dev/null && [ "$(df --output=source /mnt | tail -n1)" != "$(df --output=source / | tail -n1)" ]; then
+          MNT_SEPARATE=1
+          MNT_FREE="$(df -BG --output=avail /mnt | tail -n1 | tr -dc '0-9')"
+        fi
+        FOX_SRC="${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}"
+        AVAILABLE_GB="${ROOT_FREE:-0}"
+        RECOVERY_SWAP_FILE=/swapfile
+        if [ "${MNT_SEPARATE}" = 1 ] && [ "${MNT_FREE:-0}" -gt "${AVAILABLE_GB}" ]; then
+          AVAILABLE_GB="${MNT_FREE}"
+          FOX_SRC="/mnt/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}"
+          RECOVERY_SWAP_FILE=/mnt/fox_swapfile
+          sudo mkdir -p "$FOX_SRC"
+          sudo chown "$(id -u):$(id -g)" /mnt/OrangeFox "$FOX_SRC"
+        fi
+        echo "FOX_DIR=${FOX_SRC}" >> "${GITHUB_ENV}"
+        echo "RECOVERY_SWAP_FILE=${RECOVERY_SWAP_FILE}" >> "${GITHUB_ENV}"
+        echo "Disk after cleanup: /=${ROOT_FREE:-0} GiB; /mnt=${MNT_FREE:-0} GiB separate=${MNT_SEPARATE}; source=${FOX_SRC}"
+        if [ "${AVAILABLE_GB}" -lt 50 ]; then
+          echo "::error::Only ${AVAILABLE_GB} GiB available for the shallow OrangeFox source tree; stopping before a partial sync."
+          df -hT / /mnt || true
+          sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -30 || true
+          exit 1
+        elif [ "${AVAILABLE_GB}" -lt 65 ]; then
+          echo "::warning::Only ${AVAILABLE_GB} GiB available; shallow manifest trimming is enabled, but final build headroom is tight."
+        fi
+        df -hT / /mnt || true
         free -h
 
     - name: 📊 Disk and memory
@@ -737,60 +786,121 @@ jobs:
           exit 1
         fi
 
-    - name: 📋 Set-up Manifest
-      if: inputs.MANIFEST_BRANCH == '16.0' && inputs.BUILD_MODE != 'kernel-only'
+    - name: 📋 Set-up shallow, trimmed Manifest
+      if: inputs.BUILD_MODE != 'kernel-only'
       run: |
-        set -uo pipefail
+        set -Eeuo pipefail
         LOG="${GITHUB_WORKSPACE}/manifest_sync.log"
-        : > "$LOG"
-        df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
-        mkdir -p "${GITHUB_WORKSPACE}/OrangeFox"
-        cd "${GITHUB_WORKSPACE}/OrangeFox"
-        git config --global user.name "${{ github.actor }}"
-        git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
-        for clone_try in 1 2 3; do
-          if git clone --depth 1 --branch master https://gitlab.com/OrangeFox/sync.git; then
-            break
-          fi
-          rm -rf sync
-          if [ "$clone_try" -eq 3 ]; then
-            echo "::error::Unable to clone OrangeFox sync scripts after 3 attempts"
-            exit 1
-          fi
-          sleep $((clone_try * 10))
-        done
-        cd sync
+        : > "${LOG}"
+        REPO_BRANCH="fox_${{ inputs.MANIFEST_BRANCH }}"
+        mkdir -p "${FOX_DIR}"
+        cd "${FOX_DIR}"
+        df -hT "${FOX_DIR}" | tee -a "${LOG}"
+
+        if [ "${{ inputs.MANIFEST_BRANCH }}" = 12.1 ]; then
+          # OrangeFox has no fox_12.1 branch in OrangeFox/Manifest. Its
+          # supported 12.1 setup uses the minimal TWRP manifest plus the
+          # OrangeFox sync script to patch in the recovery/vendor sources.
+          SYNC_DIR="${RUNNER_TEMP}/orangefox-sync"
+          git clone --depth=1 --branch master https://gitlab.com/OrangeFox/sync.git "${SYNC_DIR}" 2>&1 | tee -a "${LOG}"
+          cd "${SYNC_DIR}"
+          ./orangefox_sync.sh --branch 12.1 --path "${FOX_DIR}" 2>&1 | tee -a "${LOG}"
+          cd "${FOX_DIR}"
+          echo "OrangeFox R12.1 setup completed via official sync script." | tee -a "${LOG}"
+          df -hT "${FOX_DIR}" | tee -a "${LOG}"
+        else
+        # Keep the upstream manifest shallow. The tested selective trim applies
+        # only to Fox 16; leave other branch manifests unmodified.
+        repo init --depth=1 --no-clone-bundle --repo-rev=stable \
+          -u https://gitlab.com/OrangeFox/Manifest.git -b "${REPO_BRANCH}" 2>&1 | tee -a "${LOG}"
+        if [ "${{ inputs.MANIFEST_BRANCH }}" = 16.0 ]; then
+        TRIM_FILE="${FOX_DIR}/.repo/local_manifests/00-ci-trim.xml"
+        mkdir -p "$(dirname "${TRIM_FILE}")"
+        cat > "${TRIM_FILE}" <<'XML'
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!-- CI-only trim; preserve required miatoll build toolchains. -->
+        <manifest>
+          <remove-project path="device/xiaomi/mondrian" />
+          <remove-project path="device/xiaomi/sm84xx-common" />
+          <remove-project path="external/ttyd" />
+          <remove-project path="external/libwebsockets" />
+          <remove-project path="external/libuv" />
+          <remove-project path="external/json-c" />
+          <remove-project path="external/rclone" />
+          <remove-project path="prebuilts/fox-go" />
+          <remove-project path="prebuilts/fox-ndk" />
+          <remove-project path="external/fox-cargo" />
+        </manifest>
+        XML
+        echo "Manifest branch=${REPO_BRANCH}; shallow depth=1; optional projects trimmed." | tee -a "${LOG}"
+        cat "${TRIM_FILE}" | tee -a "${LOG}"
+        else
+          echo "Manifest branch=${REPO_BRANCH}; shallow sync, no project trimming." | tee -a "${LOG}"
+        fi
+
         sync_rc=1
         for attempt in 1 2; do
-          echo "=== OrangeFox manifest sync attempt $attempt/2 ===" | tee -a "$LOG"
-          timeout --foreground --signal=TERM --kill-after=60 18m \
-            ./orangefox_sync.sh --branch "${{ inputs.MANIFEST_BRANCH }}" --path "${FOX_DIR}" 2>&1 | tee -a "$LOG"
+          EXTRA=()
+          [ "${attempt}" -eq 2 ] && EXTRA+=(--force-sync)
+          echo "=== shallow repo sync attempt ${attempt}/2 ===" | tee -a "${LOG}"
+          set +e
+          timeout --foreground --signal=TERM --kill-after=60 60m \
+            repo sync -c -j"$(nproc)" --no-clone-bundle --no-tags --fail-fast \
+            "${EXTRA[@]}" 2>&1 | tee -a "${LOG}"
           sync_rc=${PIPESTATUS[0]}
-          if [ "$sync_rc" -eq 0 ]; then
-            break
-          fi
-          echo "Manifest sync attempt $attempt failed (exit $sync_rc); disk status:" | tee -a "$LOG"
-          df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
-          tail -n 60 "$LOG"
-          free_gib=$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -1 | tr -dc '0-9')
-          if grep -Eqi 'No space left on device|Errno 28|ENOSPC' "$LOG" || [ "${free_gib:-0}" -lt 2 ]; then
-            echo "::error::Disk exhausted during OrangeFox manifest sync (free=${free_gib:-unknown} GiB); stopping retries."
-            df -hT "${GITHUB_WORKSPACE}" | tee -a "$LOG" || true
-            df -ih "${GITHUB_WORKSPACE}" | tee -a "$LOG" || true
+          set -e
+          [ "${sync_rc}" -eq 0 ] && break
+          FREE_GB="$(df -BG --output=avail "${FOX_DIR}" | tail -n1 | tr -dc '0-9')"
+          echo "Repo sync attempt ${attempt} failed (exit ${sync_rc}); free=${FREE_GB:-unknown} GiB." | tee -a "${LOG}"
+          if grep -Eqi 'No space left on device|Errno 28|ENOSPC' "${LOG}" || [ "${FREE_GB:-0}" -lt 2 ]; then
+            echo "::error::Disk exhausted during manifest sync. Shallow sync and CI manifest trimming were enabled; refusing a partial checkout."
+            df -hT "${FOX_DIR}" | tee -a "${LOG}" || true
+            df -ih "${FOX_DIR}" | tee -a "${LOG}" || true
             sudo du -xhd1 /opt /usr/local /home/runner "${FOX_DIR}" 2>/dev/null | sort -h | tail -40 || true
             exit 1
           fi
-          if [ "$attempt" -lt 2 ]; then sleep 10; fi
+          if [ "${attempt}" -eq 1 ]; then sleep 10; fi
         done
-        if [ "$sync_rc" -ne 0 ]; then
-          echo "::error::OrangeFox manifest sync failed after retry (exit $sync_rc)"
-          tail -n 30 "$LOG" | while IFS= read -r line; do
-            [ -n "$line" ] && echo "::error title=Manifest sync diagnostic::$line"
-          done
-          exit "$sync_rc"
+        if [ "${sync_rc}" -ne 0 ]; then
+          echo "::error::Shallow OrangeFox manifest sync failed (exit ${sync_rc})."
+          tail -n 80 "${LOG}" || true
+          exit "${sync_rc}"
         fi
-        echo "Manifest sync completed; disk after sync:" | tee -a "$LOG"
-        df -h "${GITHUB_WORKSPACE}" | tee -a "$LOG"
+
+        REQUIRED=(
+          build/envsetup.sh
+          build/make
+          build/soong
+          bootable/recovery
+          vendor/recovery
+          vendor/twrp/config/common.mk
+          device/qcom/twrp-common
+          external/foxcli
+          external/rust/android-crates-io
+          external/bash
+          external/libncurses
+          prebuilts/tools-lineage
+          platform/prebuilts/clang/host/linux-x86
+        )
+        MISSING=()
+        for path in "${REQUIRED[@]}"; do
+          [ -e "${FOX_DIR}/${path}" ] || MISSING+=("${path}")
+        done
+        if [ "${#MISSING[@]}" -gt 0 ]; then
+          echo "::error::Manifest missing required build projects: ${MISSING[*]}"
+          exit 1
+        fi
+        echo "Manifest sync completed successfully; tree size and disk headroom:" | tee -a "${LOG}"
+        du -sh "${FOX_DIR}" "${FOX_DIR}/.repo" 2>/dev/null | tee -a "${LOG}" || true
+        df -hT "${FOX_DIR}" | tee -a "${LOG}"
+        fi
+
+    - name: 🎨 Apply rounded modern recovery icons
+      if: inputs.BUILD_MODE != 'kernel-only'
+      run: |
+        set -Eeuo pipefail
+        bash "${GITHUB_WORKSPACE}/scripts/round-recovery-icons.sh" \
+          "${FOX_DIR}/bootable/recovery/gui/theme"
 
     - name: 🧹 Reclaim manifest metadata before restoring recovery cache
       if: inputs.BUILD_MODE != 'kernel-only'
@@ -802,21 +912,26 @@ jobs:
           du -sh "${FOX_DIR}/.repo" || true
           rm -rf "${FOX_DIR}/.repo"
         fi
-        df -h "${GITHUB_WORKSPACE}"
+        df -h "${FOX_DIR}"
 
     - name: 📊 Check disk budget for recovery cache restore
       id: cache_budget
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
-        FREE_GB="$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -n1 | tr -dc '0-9')"
-        if [ "${FREE_GB:-0}" -ge 12 ]; then
+        # df errors when the cache path has not been created yet on a fresh runner.
+        mkdir -p "${RECOVERY_CCACHE_DIR}"
+        FREE_SOURCE_GB="$(df -BG --output=avail "${FOX_DIR}" | tail -n1 | tr -dc '0-9')"
+        FREE_CACHE_GB="$(df -BG --output=avail "${RECOVERY_CCACHE_DIR}" | tail -n1 | tr -dc '0-9')"
+        FREE_SOURCE_GB="${FREE_SOURCE_GB:-0}"
+        FREE_CACHE_GB="${FREE_CACHE_GB:-0}"
+        if [ "$FREE_SOURCE_GB" -ge 12 ] && [ "$FREE_CACHE_GB" -ge 2 ]; then
           echo "restore=true" >> "${GITHUB_OUTPUT}"
           echo "use_ccache=true" >> "${GITHUB_OUTPUT}"
-          echo "${FREE_GB} GiB free; bounded 1 GiB cache restore allowed."
+          echo "Source disk=${FREE_SOURCE_GB} GiB; cache disk=${FREE_CACHE_GB} GiB; cached ccache restore allowed, with dynamic safe growth limit configured after restore."
         else
           echo "restore=false" >> "${GITHUB_OUTPUT}"
           echo "use_ccache=false" >> "${GITHUB_OUTPUT}"
-          echo "::warning::Only ${FREE_GB:-0} GiB free; skipping ccache to protect source and image space."
+          echo "::warning::Source free=${FREE_SOURCE_GB} GiB, cache free=${FREE_CACHE_GB} GiB; skipping ccache to protect disk headroom."
         fi
 
     - name: ♻️ Restore recovery ccache
@@ -855,12 +970,33 @@ jobs:
       if: inputs.BUILD_MODE != 'kernel-only'
       run: |
         set -Eeuo pipefail
-        if [ "${{ steps.cache_budget.outputs.use_ccache }}" = true ]; then
-          mkdir -p "${RECOVERY_CCACHE_DIR}" "${RUNNER_TEMP}/recovery-ccache-tmp"
+        mkdir -p "${RECOVERY_CCACHE_DIR}"
+        FREE_GB="$(df -BG --output=avail "${FOX_DIR}" | tail -n1 | tr -dc '0-9')"
+        FREE_CACHE_GB="$(df -BG --output=avail "${RECOVERY_CCACHE_DIR}" | tail -n1 | tr -dc '0-9')"
+        SOURCE_FS="$(df --output=source "${FOX_DIR}" | tail -n1 | xargs)"
+        CACHE_FS="$(df --output=source "${RECOVERY_CCACHE_DIR}" | tail -n1 | xargs)"
+        FREE_GB="${FREE_GB:-0}"
+        FREE_CACHE_GB="${FREE_CACHE_GB:-0}"
+        # Reserve 8 GiB for swap, leaving more post-sync disk for persistent ccache.
+        REQUESTED_GB=8
+        BUILD_RESERVE_GB=9
+        SWAP_GB=$((FREE_GB - BUILD_RESERVE_GB))
+        [ "${SWAP_GB}" -ge 0 ] || SWAP_GB=0
+        [ "${SWAP_GB}" -le "${REQUESTED_GB}" ] || SWAP_GB="${REQUESTED_GB}"
+        if [ "${SOURCE_FS}" = "${CACHE_FS}" ]; then
+          CACHE_LIMIT_GB=$((FREE_CACHE_GB - SWAP_GB - BUILD_RESERVE_GB))
+          CACHE_BUDGET_NOTE="same filesystem; reserved ${SWAP_GB} GiB swap + ${BUILD_RESERVE_GB} GiB build space"
+        else
+          CACHE_LIMIT_GB=$((FREE_CACHE_GB - 2))
+          CACHE_BUDGET_NOTE="separate cache filesystem; reserved 2 GiB"
+        fi
+        [ "${CACHE_LIMIT_GB}" -ge 0 ] || CACHE_LIMIT_GB=0
+        if [ "${{ steps.cache_budget.outputs.use_ccache }}" = true ] && [ "${CACHE_LIMIT_GB}" -ge 1 ]; then
+          mkdir -p "${RUNNER_TEMP}/recovery-ccache-tmp"
           chmod 700 "${RECOVERY_CCACHE_DIR}" "${RUNNER_TEMP}/recovery-ccache-tmp"
           echo "CCACHE_TEMPDIR=${RUNNER_TEMP}/recovery-ccache-tmp" >> "${GITHUB_ENV}"
           ccache --set-config=cache_dir="${RECOVERY_CCACHE_DIR}"
-          ccache --set-config=max_size=1G
+          ccache --set-config=max_size="${CACHE_LIMIT_GB}G"
           ccache --set-config=compression=true
           ccache --set-config=sloppiness=include_file_mtime,time_macros
           ccache -z
@@ -872,31 +1008,25 @@ jobs:
           echo "RECOVERY_USE_CCACHE=0" >> "${GITHUB_ENV}"
           echo "RECOVERY_CCACHE_READY=0" >> "${GITHUB_ENV}"
           echo "cache_ready=false" >> "${GITHUB_OUTPUT}"
+          echo "::warning::Skipping ccache: safe cache budget is ${CACHE_LIMIT_GB} GiB (${CACHE_BUDGET_NOTE})."
         fi
-        sudo swapoff /swapfile 2>/dev/null || true
-        sudo rm -f /swapfile 2>/dev/null || true
-        FREE_GB="$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -n1 | tr -dc '0-9')"
-        FREE_GB="${FREE_GB:-0}"
-        REQUESTED_GB=15
-        # Preserve 8 GiB for output plus up to 1 GiB for ccache growth.
-        BUILD_RESERVE_GB=9
-        SWAP_GB=$((FREE_GB - BUILD_RESERVE_GB))
-        [ "${SWAP_GB}" -ge 0 ] || SWAP_GB=0
-        [ "${SWAP_GB}" -le "${REQUESTED_GB}" ] || SWAP_GB="${REQUESTED_GB}"
-        echo "Post-sync free=${FREE_GB} GiB; reserve=${BUILD_RESERVE_GB} GiB; recovery swap=${SWAP_GB} GiB; ccache cap=1 GiB."
+        SWAP_FILE="${RECOVERY_SWAP_FILE:-/swapfile}"
+        sudo swapoff "${SWAP_FILE}" 2>/dev/null || true
+        sudo rm -f "${SWAP_FILE}" 2>/dev/null || true
+        echo "Post-sync source free=${FREE_GB} GiB; recovery swap=${SWAP_GB} GiB; ccache max=${CACHE_LIMIT_GB} GiB (${CACHE_BUDGET_NOTE})."
         if [ "${SWAP_GB}" -gt 0 ]; then
-          sudo fallocate -l "${SWAP_GB}G" /swapfile || \
-            sudo dd if=/dev/zero of=/swapfile bs=1M count=$((SWAP_GB * 1024)) status=none
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile >/dev/null
-          sudo swapon /swapfile
+          sudo fallocate -l "${SWAP_GB}G" "${SWAP_FILE}" || \
+            sudo dd if=/dev/zero of="${SWAP_FILE}" bs=1M count=$((SWAP_GB * 1024)) status=none
+          sudo chmod 600 "${SWAP_FILE}"
+          sudo mkswap "${SWAP_FILE}" >/dev/null
+          sudo swapon "${SWAP_FILE}"
           sudo sysctl -w vm.swappiness=10 >/dev/null
           sudo sysctl -w vm.vfs_cache_pressure=50 >/dev/null
         else
           echo "::warning::No disk-backed swap fits; keeping free disk for the recovery image."
         fi
         echo "Recovery cache directory: ${RECOVERY_CCACHE_DIR}"
-        df -h "${GITHUB_WORKSPACE}"
+        df -h "${FOX_DIR}"
         free -h
         swapon --show
 
@@ -1098,7 +1228,7 @@ jobs:
         set -Eeuo pipefail
         df -h "${FOX_DIR}" || df -h /
         free -h
-        available_gib=$(df -BG --output=avail "${GITHUB_WORKSPACE}" | tail -1 | tr -dc '0-9')
+        available_gib=$(df -BG --output=avail "${FOX_DIR}" | tail -1 | tr -dc '0-9')
         echo "Available workspace disk: ${available_gib} GiB"
         sudo du -xhd1 /opt /usr/local /home/runner 2>/dev/null | sort -h | tail -40 || true
 
@@ -1122,7 +1252,7 @@ jobs:
             sleep 120
             {
               echo "=== live runner resources $(date -Is) ==="
-              df -h "${GITHUB_WORKSPACE}"
+              df -h "${FOX_DIR}"
               free -h
             } | tee -a "${GITHUB_WORKSPACE}/build.log" || true
           done
@@ -1147,12 +1277,13 @@ jobs:
             unset CCACHE_DIR CCACHE_TEMPDIR CCACHE_EXEC
             echo "== recovery build attempt ${attempt} (ccache off) =="
           fi
-          echo "=== build started $(date -Is); host=$(hostname); jobs=2; FOX_BUILD_TYPE=${FOX_BUILD_TYPE} ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
+          BUILD_JOBS=$(nproc)
+          echo "=== build started $(date -Is); host=$(hostname); jobs=${BUILD_JOBS}; FOX_BUILD_TYPE=${FOX_BUILD_TYPE} ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
           (
             set -e
             set -o pipefail
             lunch twrp_${N}-eng || lunch fox_${N}-eng
-            mka -j2 adbd ${BUILD_TARGET}image
+            mka -j"${BUILD_JOBS}" adbd ${BUILD_TARGET}image
           ) 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
           RC=${PIPESTATUS[0]}
           echo "=== build attempt ${attempt} finished $(date -Is) rc=$RC ===" | tee -a "${GITHUB_WORKSPACE}/build.log"
@@ -1224,7 +1355,7 @@ jobs:
         set +e
         echo "Recovery ccache diagnostics (run ${GITHUB_RUN_ID})"
         echo "CCACHE_DIR=${RECOVERY_CCACHE_DIR}"
-        df -h "${GITHUB_WORKSPACE}"
+        df -h "${FOX_DIR}"
         if [ -d "${RECOVERY_CCACHE_DIR}" ]; then
           du -sh "${RECOVERY_CCACHE_DIR}"
           find "${RECOVERY_CCACHE_DIR}" -type f | wc -l | awk '{print "ccache file count=" $1}'
@@ -1326,8 +1457,8 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         files: |
-          OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/out/target/product/${{ inputs.DEVICE_NAME }}/OrangeFox*.img
-          OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}/out/target/product/${{ inputs.DEVICE_NAME }}/OrangeFox*.zip
+          ${{ env.FOX_DIR }}/out/target/product/${{ inputs.DEVICE_NAME }}/OrangeFox*.img
+          ${{ env.FOX_DIR }}/out/target/product/${{ inputs.DEVICE_NAME }}/OrangeFox*.zip
         name: OrangeFox Recovery for ${{ inputs.DEVICE_NAME }} // ${{ env.BUILD_DATE }}
         tag_name: ${{ github.run_id }}
         body: |
