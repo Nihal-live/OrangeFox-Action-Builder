@@ -108,13 +108,6 @@ on:
         type: string
         required: false
         default: ""
-      trim_manifest:
-        description: "R12.1 uses the official unmodified sync manifest"
-        type: choice
-        required: true
-        default: "none"
-        options:
-          - none
       strip_repo_metadata:
         description: "Delete .repo after sync (reclaims ~4-8 GB; not needed by mka)"
         type: boolean
@@ -194,7 +187,7 @@ env:
   LANG: C.UTF-8
   LC_ALL: C.UTF-8
   # Trimmed-manifest bookkeeping lives in one place.
-  TRIM_MANIFEST: ${{ inputs.trim_manifest }}
+  TRIM_MANIFEST: none
 
 # =============================================================================
 # 3 — BUILD JOB
@@ -1806,7 +1799,7 @@ jobs:
           M+="<b>📱 Device</b>  <code>${{ inputs.device_codename }}</code>%0A"
           M+="<b>🎛️ Target</b>  <code>${{ inputs.build_target }}</code> · <code>${{ inputs.fox_build_type }}</code>%0A"
           M+="<b>🌳 Tree</b>  <code>${{ inputs.device_tree_branch }}</code>%0A"
-          M+="<b>🗜️ Trim</b>  <code>${{ inputs.trim_manifest }}</code>%0A"
+          M+="<b>🗜️ Trim</b>  <code>none (R12.1)</code>%0A"
           M+="<b>🕒 When</b>  $(date -u '+%Y-%m-%d %H:%M UTC')%0A%0A"
           M+="<b>📄 LOG TAIL</b>%0A<pre>${TAIL}</pre>%0A%0A"
           M+="<b>🔗 RUN</b>  <a href=\"${RUN_LINK}\">#${{ github.run_number }}</a>"
