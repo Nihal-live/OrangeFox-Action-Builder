@@ -161,7 +161,7 @@ jobs:
       contents: read
     steps:
     - name: 📥 Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: 📥 Fetch Yuki FT8756 kernel port helper
       run: |
@@ -204,7 +204,7 @@ jobs:
     # ------------------------------------------------------------------
     - name: ♻️ Restore kernel ccache
       if: inputs.BUILD_MODE != 'recovery-only'
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: /home/runner/.ccache-kernel
         key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
@@ -213,7 +213,7 @@ jobs:
 
     - name: ♻️ Restore Erabous Neutron Clang cache
       if: inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: /home/runner/neutron-clang
         key: neutron-clang-${{ runner.os }}-06092026
@@ -599,7 +599,7 @@ jobs:
 
     - name: 💾 Save Erabous Neutron Clang cache
       if: success() && inputs.BUILD_MODE != 'recovery-only' && inputs.KERNEL_REPO == 'https://github.com/Nihal-live/Erabous_Kernel.git'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: /home/runner/neutron-clang
         key: neutron-clang-${{ runner.os }}-06092026
@@ -620,7 +620,7 @@ jobs:
 
     - name: 💾 Save kernel ccache
       if: always() && inputs.BUILD_MODE != 'recovery-only'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: /home/runner/.ccache-kernel
         key: kernel-ccache-${{ inputs.DEVICE_NAME }}-${{ env.KERNEL_CACHE_FLAVOR }}-${{ inputs.KERNEL_BRANCH }}-${{ github.run_id }}
@@ -631,7 +631,7 @@ jobs:
 
     - name: 🚨 Upload kernel failure diagnostics
       if: failure() && inputs.BUILD_MODE != 'recovery-only'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: kernel-failure-diagnostics-${{ github.run_id }}
         path: |
@@ -640,7 +640,7 @@ jobs:
 
     - name: 📦 Upload kernel outputs for recovery job
       if: success()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: kernel-output-${{ github.run_id }}
         path: |
@@ -668,7 +668,7 @@ jobs:
       contents: write
     steps:
     - name: 📥 Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     # Reference: carlodandan/OrangeFox-Action-Builder uses slimhub_actions
     # before its Android build. Pin the cleaner and retain host compilers,
@@ -738,7 +738,7 @@ jobs:
 
     - name: 📥 Download freshly built kernel
       if: inputs.BUILD_MODE == 'full'
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: kernel-output-${{ github.run_id }}
         path: ${{ github.workspace }}
@@ -938,7 +938,7 @@ jobs:
       id: restore_recovery_ccache
       if: inputs.BUILD_MODE != 'kernel-only' && steps.cache_budget.outputs.restore == 'true'
       continue-on-error: true
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ env.RECOVERY_CCACHE_DIR }}
         key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
@@ -1377,7 +1377,7 @@ jobs:
       id: upload_recovery_ccache
       if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_CCACHE_READY == '1'
       continue-on-error: true
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: recovery-ccache-${{ github.run_id }}
         path: ${{ env.RECOVERY_CCACHE_DIR }}/
@@ -1389,7 +1389,7 @@ jobs:
       id: direct_recovery_cache_save
       if: always() && inputs.BUILD_MODE != 'kernel-only' && env.RECOVERY_CCACHE_READY == '1' && steps.upload_recovery_ccache.outcome != 'success'
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ env.RECOVERY_CCACHE_DIR }}
         key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
@@ -1432,7 +1432,7 @@ jobs:
 
     - name: 📤 Upload artifacts
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: orangefox-${{ inputs.DEVICE_NAME }}-${{ github.run_id }}
         path: artifacts/
@@ -1480,12 +1480,12 @@ jobs:
       RECOVERY_CCACHE_DIR: /home/runner/.ccache-recovery
     steps:
     - name: 📥 Checkout cache fallback helper
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         persist-credentials: false
 
     - name: 📥 Download recovery ccache artifact
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: recovery-ccache-${{ github.run_id }}
         path: ${{ env.RECOVERY_CCACHE_DIR }}
@@ -1510,7 +1510,7 @@ jobs:
     - name: 💾 Save recovery ccache to Actions cache
       id: save_recovery_ccache
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ env.RECOVERY_CCACHE_DIR }}
         key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-${{ github.run_id }}
@@ -1561,7 +1561,7 @@ jobs:
       CCACHE_RELEASE_TAG: recovery-ccache-backup-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}
     steps:
     - name: 📥 Checkout cache fallback helper
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         persist-credentials: false
 
@@ -1577,7 +1577,7 @@ jobs:
     - name: 📥 Download preserved recovery ccache artifact
       id: download_repair_artifact
       continue-on-error: true
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: recovery-ccache-${{ inputs.CACHE_RETRY_RUN_ID }}
         run-id: ${{ inputs.CACHE_RETRY_RUN_ID }}
@@ -1631,7 +1631,7 @@ jobs:
     - name: 💾 Save repaired recovery ccache to Actions cache
       id: save_repaired_ccache
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ env.RECOVERY_CCACHE_DIR }}
         key: recovery-ccache-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}-repair-${{ github.run_id }}
