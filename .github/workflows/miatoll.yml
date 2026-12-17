@@ -549,14 +549,14 @@ jobs:
 
       - name: 📥 3a. Download kernel from this run
         if: (inputs.run_type == 'full' || inputs.run_type == 'recovery-only') && inputs.kernel_source_mode == 'build-source'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: kernel-output-${{ github.run_id }}
           path: ${{ runner.temp }}/miatoll-kernel
 
       - name: ♻️ 3b. Download kernel from an earlier run
         if: (inputs.run_type == 'full' || inputs.run_type == 'recovery-only') && inputs.kernel_source_mode == 'previous-run' && inputs.kernel_run_id != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: kernel-output-${{ inputs.kernel_run_id }}
           run-id: ${{ inputs.kernel_run_id }}
@@ -1084,7 +1084,7 @@ jobs:
           ENVSETUP_RC=$?
           set -euo pipefail
           if [ "${ENVSETUP_RC}" -ne 0 ]; then
-            echo "::warning::build/envsetup.sh returned ${ENVSETUP_RC}; continuing to lunch."
+            echo "::notice::build/envsetup.sh returned ${ENVSETUP_RC}; checking lunch and product resolution before compiling."
           fi
 
           set +e +u
@@ -1092,18 +1092,28 @@ jobs:
           VENDORSETUP_RC=$?
           set -euo pipefail
           if [ "${VENDORSETUP_RC}" -ne 0 ]; then
-            echo "::warning::vendorsetup.sh returned ${VENDORSETUP_RC}."
+            echo "::notice::vendorsetup.sh returned ${VENDORSETUP_RC}; lunch/product checks will validate the resulting setup."
           fi
           command -v lunch >/dev/null || {
             echo "::error::build/envsetup.sh did not define lunch."
             exit 1
           }
 
-          CHOICES="$(grep -h 'COMMON_LUNCH_CHOICES' -A12 \
-            "device/xiaomi/${DEVICE_INPUT}/AndroidProducts.mk" \
-            | tr ' \\\t' '\n\n ' \
-            | grep -E '^[a-z0-9_]+-[a-z0-9_]+-(eng|userdebug|user)$' \
-            | sort -u || true)"
+          CHOICES="$(awk '
+            /^[[:space:]]*COMMON_LUNCH_CHOICES[[:space:]]*:=/ {
+              capture = 1
+              sub(/^[^:]*:=[[:space:]]*/, "")
+            }
+            capture {
+              continues = ($0 ~ /\\[[:space:]]*$/)
+              sub(/[[:space:]]*#.*/, "")
+              gsub(/\\/, "")
+              for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[a-z0-9_]+(-[a-z0-9_]+)?-(eng|userdebug|user)$/) print $i
+              }
+              if (!continues) exit
+            }
+          ' "device/xiaomi/${DEVICE_INPUT}/AndroidProducts.mk" | sort -u)"
           CANDIDATES=()
           for variant in eng userdebug user; do
             while IFS= read -r choice; do
@@ -1237,7 +1247,7 @@ jobs:
           ENVSETUP_RC=$?
           set -euo pipefail
           if [ "${ENVSETUP_RC}" -ne 0 ]; then
-            echo "::warning::build/envsetup.sh returned ${ENVSETUP_RC}; continuing to lunch."
+            echo "::notice::build/envsetup.sh returned ${ENVSETUP_RC}; checking lunch and product resolution before compiling."
           fi
 
           set +e +u
@@ -1245,7 +1255,7 @@ jobs:
           VENDORSETUP_RC=$?
           set -euo pipefail
           if [ "${VENDORSETUP_RC}" -ne 0 ]; then
-            echo "::warning::vendorsetup.sh returned ${VENDORSETUP_RC}."
+            echo "::notice::vendorsetup.sh returned ${VENDORSETUP_RC}; lunch/product checks will validate the resulting setup."
           fi
 
           set +e +u
