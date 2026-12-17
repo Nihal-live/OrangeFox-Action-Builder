@@ -491,7 +491,7 @@ jobs:
           )
           # Present on 22.04, dropped/renamed on 24.04+: best-effort only.
           OPTIONAL=(
-            lib32ncurses-dev lib32ncurses5-dev lib32readline-dev
+            lib32ncurses-dev lib32readline-dev
             libncurses5-dev libsdl1.2-dev lib32stdc++6
           )
 
