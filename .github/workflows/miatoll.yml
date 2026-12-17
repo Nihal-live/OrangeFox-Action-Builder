@@ -76,10 +76,15 @@ on:
         required: true
         default: "https://github.com/Nihal-live/Ofox_Builder_miatoll.git"
       device_tree_branch:
-        description: "Device tree mirror branch"
+        description: "Device tree branch (dt-fox_12.1 mirror or upstream fox_12.1)"
         type: string
         required: true
         default: "dt-fox_12.1"
+      ui_repo:
+        description: "Recovery UI source repository (independent of the device tree)"
+        type: string
+        required: true
+        default: "https://github.com/Nihal-live/Ofox_Builder_miatoll.git"
       device_codename:
         description: "Device codename (device/xiaomi/<codename>, out/target/product/<codename>)"
         type: string
@@ -99,29 +104,27 @@ on:
           - recoveryimage
           - bootimage
       lunch_variant:
-        description: "Android release suffix (bp2a for Fox 16); leave blank for standard Fox 12.1 lunch choices"
+        description: "Optional R12.1 lunch suffix; normally leave blank"
         type: string
         required: false
         default: ""
       trim_manifest:
-        description: "Manifest trimming profile; none is recommended for R12.1"
+        description: "R12.1 uses the official unmodified sync manifest"
         type: choice
         required: true
         default: "none"
         options:
           - none
-          - reference-only
-          - aggressive
       strip_repo_metadata:
         description: "Delete .repo after sync (reclaims ~4-8 GB; not needed by mka)"
         type: boolean
         required: true
         default: true
       fox_build_type:
-        description: "FOX_BUILD_TYPE — Beta for community/testing, Stable for a maintained release"
+        description: "OrangeFox build channel"
         type: choice
         required: true
-        default: "Beta"
+        default: "Unofficial"
         options:
           - Beta
           - Unofficial
@@ -233,16 +236,17 @@ jobs:
           TREE_BRANCH: ${{ inputs.device_tree_branch }}
         run: |
           set -euo pipefail
-          if [[ "${MANIFEST_BRANCH}" == 12.1 && "${TREE_BRANCH}" != dt-fox_12.1 ]]; then
-            echo "::error::OrangeFox 12.1 source requires device-tree branch dt-fox_12.1."
+          if [[ "${MANIFEST_BRANCH}" != 12.1 ]]; then
+            echo "::error::This workflow builds OrangeFox R12.1 only."
             exit 1
           fi
-          if [[ "${MANIFEST_BRANCH}" == fox_16.0 && "${TREE_BRANCH}" != dt-fox_16.0 ]]; then
-            echo "::error::Fox 16.0 source requires device-tree branch dt-fox_16.0."
+          if [[ "${TREE_BRANCH}" != dt-fox_12.1 && "${TREE_BRANCH}" != fox_12.1 ]]; then
+            echo "::error::Select either the user mirror dt-fox_12.1 or upstream fox_12.1 tree."
             exit 1
           fi
-          if [[ "${MANIFEST_BRANCH}" == 12.1 && "${TRIM_MANIFEST}" != none ]]; then
-            echo "::notice::Manifest trimming is Fox 16-only; the official R12.1 sync helper is used without local-manifest trimming."
+          if [[ "${TRIM_MANIFEST}" != none ]]; then
+            echo "::error::R12.1 must use the unmodified manifest."
+            exit 1
           fi
           if [[ "${KERNEL_MODE}" == previous-run && -z "${KERNEL_RUN_ID}" ]]; then
             echo "::error::kernel_source_mode=previous-run requires kernel_run_id."
@@ -973,17 +977,17 @@ jobs:
             done
           fi
 
-      - name: 🦊 8b. Use mirrored OrangeFox Recovery source
+      - name: 🦊 8b. Use your R12.1 Recovery UI source
         env:
-          UI_REPO: ${{ inputs.device_tree_repo }}
+          UI_REPO: ${{ inputs.ui_repo }}
           MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
         run: |
           set -euo pipefail
-          case "${MANIFEST_BRANCH}" in
-            12.1|fox_12.1) UI_BRANCH=ui-fox_12.1 ;;
-            16.0|fox_16.0) UI_BRANCH=ui-fox_16.0 ;;
-            *) echo "::error::No mirrored Recovery UI branch is mapped for ${MANIFEST_BRANCH}"; exit 1 ;;
-          esac
+          if [[ "${MANIFEST_BRANCH}" != 12.1 ]]; then
+            echo "::error::This workflow only supports the R12.1 Recovery UI source."
+            exit 1
+          fi
+          UI_BRANCH=ui-fox_12.1
           UI_CLONE="${RUNNER_TEMP}/orangefox-recovery-ui"
           UI_DEST="${SRC_DIR}/bootable/recovery"
           rm -rf "${UI_CLONE}"
