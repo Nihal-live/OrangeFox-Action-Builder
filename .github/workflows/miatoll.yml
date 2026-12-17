@@ -76,7 +76,7 @@ on:
         required: true
         default: "https://github.com/Nihal-live/Ofox_Builder_miatoll.git"
       device_tree_branch:
-        description: "Device tree mirror branch"
+        description: "Your R12.1 miatoll device-tree branch"
         type: string
         required: true
         default: "dt-fox_12.1"
@@ -99,29 +99,20 @@ on:
           - recoveryimage
           - bootimage
       lunch_variant:
-        description: "Android release suffix (bp2a for Fox 16); leave blank for standard Fox 12.1 lunch choices"
+        description: "Optional R12.1 lunch suffix; normally leave blank"
         type: string
         required: false
         default: ""
-      trim_manifest:
-        description: "Manifest trimming profile; none is recommended for R12.1"
-        type: choice
-        required: true
-        default: "none"
-        options:
-          - none
-          - reference-only
-          - aggressive
       strip_repo_metadata:
         description: "Delete .repo after sync (reclaims ~4-8 GB; not needed by mka)"
         type: boolean
         required: true
         default: true
       fox_build_type:
-        description: "FOX_BUILD_TYPE — Beta for community/testing, Stable for a maintained release"
+        description: "OrangeFox build channel"
         type: choice
         required: true
-        default: "Beta"
+        default: "Unofficial"
         options:
           - Beta
           - Unofficial
@@ -191,7 +182,7 @@ env:
   LANG: C.UTF-8
   LC_ALL: C.UTF-8
   # Trimmed-manifest bookkeeping lives in one place.
-  TRIM_MANIFEST: ${{ inputs.trim_manifest }}
+  TRIM_MANIFEST: none
 
 # =============================================================================
 # 3 — BUILD JOB
@@ -233,16 +224,17 @@ jobs:
           TREE_BRANCH: ${{ inputs.device_tree_branch }}
         run: |
           set -euo pipefail
-          if [[ "${MANIFEST_BRANCH}" == 12.1 && "${TREE_BRANCH}" != dt-fox_12.1 ]]; then
-            echo "::error::OrangeFox 12.1 source requires device-tree branch dt-fox_12.1."
+          if [[ "${MANIFEST_BRANCH}" != 12.1 ]]; then
+            echo "::error::This workflow builds OrangeFox R12.1 only."
             exit 1
           fi
-          if [[ "${MANIFEST_BRANCH}" == fox_16.0 && "${TREE_BRANCH}" != dt-fox_16.0 ]]; then
-            echo "::error::Fox 16.0 source requires device-tree branch dt-fox_16.0."
+          if [[ "${TREE_BRANCH}" != dt-fox_12.1 ]]; then
+            echo "::error::The proven R12.1 workflow requires your device-tree branch dt-fox_12.1."
             exit 1
           fi
-          if [[ "${MANIFEST_BRANCH}" == 12.1 && "${TRIM_MANIFEST}" != none ]]; then
-            echo "::notice::Manifest trimming is Fox 16-only; the official R12.1 sync helper is used without local-manifest trimming."
+          if [[ "${TRIM_MANIFEST}" != none ]]; then
+            echo "::error::R12.1 must use the unmodified manifest."
+            exit 1
           fi
           if [[ "${KERNEL_MODE}" == previous-run && -z "${KERNEL_RUN_ID}" ]]; then
             echo "::error::kernel_source_mode=previous-run requires kernel_run_id."
@@ -586,7 +578,7 @@ jobs:
           ARTIFACT_NAME="orangefox-${SAFE_DEVICE}-${BUILD_DATE}"
 
           # Read release metadata from the vendor branch matching this build.
-          if [[ "${MANIFEST_BRANCH}" == 12.1 ]]; then VENDOR_BRANCH=fox_12.1; else VENDOR_BRANCH=fox_16.0; fi
+          VENDOR_BRANCH=fox_12.1
           set +o pipefail
           FOX_RELEASE="$(curl -sSL --max-time 20 \
             "https://gitlab.com/OrangeFox/vendor/recovery/-/raw/${VENDOR_BRANCH}/OrangeFox_vendor.sh" 2>/dev/null \
@@ -620,140 +612,25 @@ jobs:
           echo "OrangeFox ${FOX_RELEASE} · ${DEVICE_INPUT} · ${BUILD_DATE} · tag ${TAG}"
 
       # =========================================================================
-      # SECTION C — OrangeFox source sync (R12.1 helper or trimmed Fox 16), device tree, lunch
+      # SECTION C — official OrangeFox R12.1 source, upstream tree, lunch
       # =========================================================================
-      - name: 🔄 5. Sync OrangeFox source
+      - name: 🔄 5. Sync official OrangeFox R12.1 source
         id: sync
         env:
           MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
-          DEVICE_INPUT: ${{ inputs.device_codename }}
         run: |
           set -euo pipefail
+          [[ "${MANIFEST_BRANCH}" == "12.1" ]] || { echo "::error::Only official OrangeFox R12.1 is supported."; exit 1; }
           mkdir -p "${SRC_DIR}"
+          SYNC_DIR="${RUNNER_TEMP}/orangefox-sync"
+          rm -rf "${SYNC_DIR}"
+          git clone --depth=1 --branch master https://github.com/OrangeFox-mirror/sync.git "${SYNC_DIR}"
+          SYNC_HELPER_SHA="$(git -C "${SYNC_DIR}" rev-parse HEAD)"
+          cd "${SYNC_DIR}"
+          ./orangefox_sync.sh --source github --branch 12.1 --path "${SRC_DIR}"
           cd "${SRC_DIR}"
-
-          # No source or compiler cache is staged on this disk. The source is
-          # fetched shallowly on each hosted run; build output stays in OUT_DIR.
-          echo "::notice::Full source-tree caches are disabled; bounded recovery ccache is enabled later only if disk headroom allows."
-
-          # ---- Use Gerrit's tracking `stable` branch for git-repo. A tag pin
-          #      is detached and makes repo warn that it cannot receive updates;
-          #      `main` is unsigned and falls back noisily. Gerrit recommends
-          #      `repo init --repo-rev=stable` for the tracking warning.
-          REPO_VERSION="stable"
-          if [ -x "${REPO_BASE:-/nonexistent}/repo" ]; then
-            sudo install -m 0755 "${REPO_BASE}/repo" /usr/local/bin/repo || true
-          fi
-
-          # OrangeFox R12.1 is not a branch of OrangeFox/Manifest. Use the
-          # project's supported sync helper, which initializes the TWRP base,
-          # applies the OrangeFox manifest changes, and clones the 12.1 sources.
-          if [[ "${MANIFEST_BRANCH}" == "12.1" ]]; then
-            SYNC_DIR="${RUNNER_TEMP}/orangefox-sync"
-            git clone --depth=1 --branch master \
-              https://github.com/OrangeFox-mirror/sync.git "${SYNC_DIR}"
-            # The helper resolves patches/ relative to its own checkout, while
-            # --path points repo sync at the actual Android source directory.
-            cd "${SYNC_DIR}"
-            ./orangefox_sync.sh --source github --branch 12.1 --path "${SRC_DIR}"
-            cd "${SRC_DIR}"
-            echo "::notice::OrangeFox R12.1 source synced through the official helper; manifest trimming is not applied in this mode."
-            echo "TRIM_MANIFEST=none" >> "${GITHUB_ENV}"
-            du -sh . .repo 2>/dev/null || true
-            df -hT "${SRC_DIR}"
-            echo "sync_ok=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          # `repo init --depth=1` makes every project a shallow clone, which
-          # keeps .repo small. `stable` tracks upstream updates and avoids the
-          # detached-tag warning shown in the run log.
-          repo init --depth=1 --no-clone-bundle --repo-rev="${REPO_VERSION}" \
-            -u https://gitlab.com/OrangeFox/Manifest.git -b "${MANIFEST_BRANCH}"
-
-          # ---- Local manifest: the supported way to CLOSE projects out of an
-          #      upstream manifest without editing files repo owns. repo loads
-          #      .repo/local_manifests/*.xml last, so these <remove-project>
-          #      entries win over default.xml / twrp-default.xml / fox.xml /
-          #      remove-minimal.xml.
-          TRIM_FILE="${SRC_DIR}/.repo/local_manifests/00-ci-trim.xml"
-
-          # Reference trees shipped for OrangeFox's own mondrian bring-up.
-          TRIM_REFERENCE=(
-            device/xiaomi/mondrian
-            device/xiaomi/sm84xx-common
-          )
-          # Web / NAS / remote-storage extras (only in `aggressive`).
-          TRIM_EXTRAS=(
-            external/ttyd
-            external/libwebsockets
-            external/libuv
-            external/json-c
-            external/rclone
-            prebuilts/fox-go
-            prebuilts/fox-ndk
-            external/fox-cargo
-          )
-
-          TRIM_PATHS=()
-          case "${TRIM_MANIFEST}" in
-            none)
-              echo "::notice::trim_manifest=none — syncing the official manifest unmodified."
-              ;;
-            reference-only)
-              TRIM_PATHS=("${TRIM_REFERENCE[@]}")
-              ;;
-            aggressive)
-              # prebuilts/fox-rust is deliberately KEPT: external/foxcli (the
-              # Rust `fox` CLI required by bootable/recovery) builds against it.
-              TRIM_PATHS=("${TRIM_REFERENCE[@]}" "${TRIM_EXTRAS[@]}")
-              echo "::notice::trim_manifest=aggressive — web/NAS/Rust extras removed (foxcli's fox-rust kept)."
-              ;;
-            *)
-              echo "::error::Unknown trim_manifest '${TRIM_MANIFEST}'"; exit 1
-              ;;
-          esac
-
-          mkdir -p "$(dirname "${TRIM_FILE}")"
-          {
-            echo '<?xml version="1.0" encoding="UTF-8"?>'
-            echo '<!-- Generated by miatoll.yml — do not edit by hand. -->'
-            echo "<!-- profile: ${TRIM_MANIFEST} | device: ${DEVICE_INPUT} -->"
-            echo '<manifest>'
-            for p in "${TRIM_PATHS[@]}"; do
-              echo "  <remove-project path=\"${p}\" />"
-            done
-            echo '</manifest>'
-          } > "${TRIM_FILE}"
-          echo "::group::local manifest (${TRIM_MANIFEST})"
-          cat "${TRIM_FILE}"
-          echo "::endgroup::"
-
-          # ---- repo sync. --fail-fast is intentional: a broken project must
-          #      fail the job, not silently yield a partial tree.
-          JOBS="$(nproc --all)"; [ "${JOBS}" -ge 4 ] || JOBS=4
-          SYNCED=0
-          for attempt in 1 2 3; do
-            EXTRA=()
-            # Attempt 2 force-syncs (clears a half-finished checkout);
-            # attempt 3 drops -c, the most tolerant form.
-            [ "${attempt}" -eq 2 ] && EXTRA+=(--force-sync)
-            echo "::group::repo sync — attempt ${attempt} (jobs=${JOBS})"
-            if [ "${attempt}" -eq 3 ]; then
-              repo sync -j"${JOBS}" --no-clone-bundle --no-tags "${EXTRA[@]+"${EXTRA[@]}"}" && SYNCED=1
-            else
-              repo sync -c -j"${JOBS}" --no-clone-bundle --no-tags --fail-fast "${EXTRA[@]+"${EXTRA[@]}"}" && SYNCED=1
-            fi
-            echo "::endgroup::"
-            if [ "${SYNCED}" -eq 1 ]; then break; fi
-            if [ "${attempt}" -eq 3 ]; then
-              echo "::error::repo sync failed 3x — a real manifest/network error. Not ignored by design."
-              exit 1
-            fi
-            echo "::warning::repo sync attempt ${attempt} failed — retrying in 20 s"
-            sleep 20
-          done
-          echo "::notice::repo sync completed; source size and remaining disk are shown below."
+          echo "SYNC_HELPER_SHA=${SYNC_HELPER_SHA}" >> "${GITHUB_ENV}"
+          echo "Official OrangeFox R12.1 sync helper commit: ${SYNC_HELPER_SHA}"
           du -sh . .repo 2>/dev/null || true
           df -hT "${SRC_DIR}"
           echo "sync_ok=true" >> "${GITHUB_OUTPUT}"
@@ -767,7 +644,7 @@ jobs:
           set -euo pipefail
           cd "${SRC_DIR}"
 
-          # ---- Required projects differ slightly between R12.1 and Fox 16.
+          # Required projects for the official R12.1 sync helper.
           REQUIRED=(
             build/envsetup.sh
             build/make
@@ -778,14 +655,8 @@ jobs:
             device/qcom/twrp-common
             external/bash
             external/libncurses
+            prebuilts/tools-lineage
           )
-          if [[ "${MANIFEST_BRANCH}" == 12.1 ]]; then
-            # The official R12.1 helper syncs the legacy TWRP base; foxcli and
-            # Rust/Clang project paths used by newer manifests are not present.
-            REQUIRED+=(prebuilts/tools-lineage)
-          else
-            REQUIRED+=(external/foxcli external/rust/android-crates-io external/ntfs-3g prebuilts/tools-lineage)
-          fi
           MISSING=()
           for path in "${REQUIRED[@]}"; do
             [ -e "${path}" ] || MISSING+=("${path}")
@@ -973,17 +844,14 @@ jobs:
             done
           fi
 
-      - name: 🦊 8b. Use mirrored OrangeFox Recovery source
+      - name: 🦊 8b. Use your R12.1 Recovery UI source
         env:
           UI_REPO: ${{ inputs.device_tree_repo }}
           MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
         run: |
           set -euo pipefail
-          case "${MANIFEST_BRANCH}" in
-            12.1|fox_12.1) UI_BRANCH=ui-fox_12.1 ;;
-            16.0|fox_16.0) UI_BRANCH=ui-fox_16.0 ;;
-            *) echo "::error::No mirrored Recovery UI branch is mapped for ${MANIFEST_BRANCH}"; exit 1 ;;
-          esac
+          [[ "${MANIFEST_BRANCH}" == "12.1" ]] || { echo "::error::Only your R12.1 UI source is supported."; exit 1; }
+          UI_BRANCH=ui-fox_12.1
           UI_CLONE="${RUNNER_TEMP}/orangefox-recovery-ui"
           UI_DEST="${SRC_DIR}/bootable/recovery"
           rm -rf "${UI_CLONE}"
@@ -994,7 +862,7 @@ jobs:
           }
           rm -rf "${UI_DEST}"
           mv "${UI_CLONE}" "${UI_DEST}"
-          echo "Using mirrored recovery source ${UI_REPO}@${UI_BRANCH} ($(git -C "${UI_DEST}" rev-parse --short HEAD))."
+          echo "Using your Recovery UI ${UI_REPO}@${UI_BRANCH} ($(git -C "${UI_DEST}" rev-parse HEAD))."
 
       - name: 🔐 Keep Keymaster running after decryption (optional)
         continue-on-error: true
@@ -1439,6 +1307,12 @@ jobs:
         env:
           DEVICE_INPUT: ${{ inputs.device_codename }}
           BUILD_TARGET: ${{ inputs.build_target }}
+          KERNEL_MODE: ${{ inputs.kernel_source_mode }}
+          KERNEL_RUN_ID: ${{ inputs.kernel_run_id }}
+          KERNEL_REPO: ${{ inputs.kernel_repository_mode == 'same-as-device-tree' && inputs.device_tree_repo || inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+          TREE_REPO: ${{ inputs.device_tree_repo }}
+          TREE_BRANCH: ${{ inputs.device_tree_branch }}
         run: |
           set -euo pipefail
           TARGET_OUT="${OUT_DIR}/target/product/${DEVICE_INPUT}"
@@ -1447,6 +1321,57 @@ jobs:
           shopt -s nullglob
 
           [ -d "${TARGET_OUT}" ] || { echo "::error::Missing ${TARGET_OUT}"; exit 1; }
+
+          # Preserve exact source/kernel provenance beside the image. Distinguish
+          # a source-built kernel from the tree prebuilt or a prior-run artifact.
+          TREE="${SRC_DIR}/device/xiaomi/${DEVICE_INPUT}"
+          KERNEL_ART_DIR="${RUNNER_TEMP}/miatoll-kernel"
+          KERNEL_LOG="${KERNEL_ART_DIR}/kernel_build.log"
+          TREE_SHA="$(git -C "${TREE}" rev-parse HEAD)"
+          RECOVERY_SHA="$(git -C "${SRC_DIR}/bootable/recovery" rev-parse HEAD)"
+          RECOVERY_REMOTE="$(git -C "${SRC_DIR}/bootable/recovery" remote get-url origin)"
+          if [[ "${KERNEL_MODE}" == "device-tree-prebuilt" ]]; then
+            KERNEL_KIND="device-tree prebuilt (not source-built)"
+            KERNEL_IMAGE="${TREE}/prebuilt/fbev2/Image.gz-dtb"
+            KERNEL_SOURCE="device tree ${TREE_REPO}@${TREE_BRANCH}"
+            KERNEL_COMMIT="prebuilt blob"
+          else
+            KERNEL_IMAGE="${TREE}/prebuilt/fbev2/Image.gz-dtb"
+            if [[ "${KERNEL_MODE}" == "previous-run" ]]; then
+              KERNEL_KIND="source-built kernel artifact reused from run ${KERNEL_RUN_ID}"
+            else
+              KERNEL_KIND="source-built by this workflow run"
+            fi
+            KERNEL_SOURCE="${KERNEL_REPO}@${KERNEL_BRANCH}"
+            KERNEL_COMMIT="$(grep -E '^[0-9a-f]{7,40} .+' "${KERNEL_LOG}" 2>/dev/null | head -n1 || echo 'commit not found in kernel log')"
+          fi
+          DTBO_FILE="${TREE}/prebuilt/fbev2/dtbo.img"
+          [[ -s "${DTBO_FILE}" ]] || DTBO_FILE="${TREE}/prebuilt/fbev2/dtbo"
+          KERNEL_VERSION="$(grep -m1 '^BUILT:' "${KERNEL_LOG}" 2>/dev/null | sed 's/^BUILT:[[:space:]]*//' || echo 'not recorded')"
+          {
+            echo "OrangeFox miatoll build provenance"
+            echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "Manifest/base: original OrangeFox R12.1 via sync helper commit=${SYNC_HELPER_SHA}"
+            echo "Recovery UI source: your Ofox_Builder_miatoll ui-fox_12.1 ${RECOVERY_REMOTE} commit=${RECOVERY_SHA}"
+            echo "Device tree: ${TREE_REPO} branch=${TREE_BRANCH} commit=${TREE_SHA}"
+            echo "Kernel selection: ${KERNEL_KIND}"
+            echo "Kernel source: ${KERNEL_SOURCE}"
+            echo "Kernel source commit: ${KERNEL_COMMIT}"
+            echo "Kernel version: ${KERNEL_VERSION}"
+            echo "Kernel image: ${KERNEL_IMAGE}"
+            if [[ -s "${KERNEL_IMAGE}" ]]; then sha256sum "${KERNEL_IMAGE}"; else echo "ERROR: selected kernel image missing"; fi
+            echo "DTBO: ${DTBO_FILE}"
+            if [[ -s "${DTBO_FILE}" ]]; then sha256sum "${DTBO_FILE}"; else echo "ERROR: selected DTBO missing"; fi
+            echo "Kernel build log: ${KERNEL_LOG}"
+            echo "Kernel output artifact contents:"
+            find "${KERNEL_ART_DIR}" -maxdepth 3 -type f -printf '%p %s bytes\\n' 2>/dev/null | sort || true
+            if [[ -s "${KERNEL_LOG}" ]]; then
+              echo "Kernel build provenance lines:"
+              grep -E 'kernel build:|BUILT:|^[0-9a-f]{7,40} ' "${KERNEL_LOG}" | head -n 30 || true
+            fi
+          } > "${ART_DIR}/build-provenance.txt"
+          cat "${ART_DIR}/build-provenance.txt"
+          cat "${ART_DIR}/build-provenance.txt" >> "${GITHUB_STEP_SUMMARY}"
 
           # ---- Flashable installer zip (not always produced) -------------------
           zips=("${TARGET_OUT}"/OrangeFox-*.zip)
@@ -1802,7 +1727,7 @@ jobs:
           M+="<b>📱 Device</b>  <code>${{ inputs.device_codename }}</code>%0A"
           M+="<b>🎛️ Target</b>  <code>${{ inputs.build_target }}</code> · <code>${{ inputs.fox_build_type }}</code>%0A"
           M+="<b>🌳 Tree</b>  <code>${{ inputs.device_tree_branch }}</code>%0A"
-          M+="<b>🗜️ Trim</b>  <code>${{ inputs.trim_manifest }}</code>%0A"
+          M+="<b>🗜️ Trim</b>  <code>none (R12.1)</code>%0A"
           M+="<b>🕒 When</b>  $(date -u '+%Y-%m-%d %H:%M UTC')%0A%0A"
           M+="<b>📄 LOG TAIL</b>%0A<pre>${TAIL}</pre>%0A%0A"
           M+="<b>🔗 RUN</b>  <a href=\"${RUN_LINK}\">#${{ github.run_number }}</a>"
